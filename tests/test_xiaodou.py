@@ -563,7 +563,8 @@ class XiaodouShellScriptsTest(unittest.TestCase):
         })
 
     def test_warm_wait_call_cap_protects_bash_timeout(self):
-        # Even if ILINK_WARM_IDLE is huge (600s), ILINK_WARM_CALL_CAP (2s) caps it.
+        # Even if ILINK_WARM_IDLE is 600s, ILINK_WARM_CALL_CAP (2s) ends the call
+        # safely with CONTINUE_WAIT and keeps the warm marker alive.
         env = dict(self.env, ILINK_WARM_IDLE="600", ILINK_WARM_CALL_CAP="2")
         t0 = time.monotonic()
         r = subprocess.run(
@@ -572,9 +573,73 @@ class XiaodouShellScriptsTest(unittest.TestCase):
         )
         elapsed = time.monotonic() - t0
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "IDLE_TIMEOUT")
+        self.assertEqual(r.stdout.strip(), "CONTINUE_WAIT")
         self.assertLess(elapsed, 6.0)
-        self.assertFalse(os.path.exists(os.path.join(self.state, "ilink-warm.json")))
+        warm_path = os.path.join(self.state, "ilink-warm.json")
+        self.assertTrue(os.path.exists(warm_path))
+        with open(warm_path, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertGreaterEqual(data["heartbeat"], data["since"])
+
+    def test_warm_wait_segmented_continue_until_idle_timeout(self):
+        # Segmented 4s idle window across 2s CALL_CAP segments:
+        #   Segment 1 -> CONTINUE_WAIT (keeps marker)
+        #   Segment 2 (--continue) -> IDLE_TIMEOUT (removes marker)
+        env = dict(self.env, ILINK_WARM_IDLE="4", ILINK_WARM_CALL_CAP="2")
+        warm_path = os.path.join(self.state, "ilink-warm.json")
+
+        r1 = subprocess.run(
+            ["bash", os.path.join(XIAODOU_DIR, "xiaodou-warm-wait.sh")],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r1.stdout.strip(), "CONTINUE_WAIT")
+        self.assertTrue(os.path.exists(warm_path))
+        with open(warm_path, encoding="utf-8") as f:
+            m1 = json.load(f)
+
+        r2 = subprocess.run(
+            ["bash", os.path.join(XIAODOU_DIR, "xiaodou-warm-wait.sh"), "--continue"],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout.strip(), "IDLE_TIMEOUT")
+        self.assertFalse(os.path.exists(warm_path))
+
+        # Calling without --continue after a reply preserves `since` and resets `activity`.
+        now = int(time.time())
+        old_since = now - 100
+        with open(warm_path, "w", encoding="utf-8") as f:
+            json.dump({"since": old_since, "activity": old_since,
+                       "heartbeat": now - 5, "until": old_since + 1500}, f)
+        env_short = dict(self.env, ILINK_WARM_IDLE="3", ILINK_WARM_CALL_CAP="1")
+        r3 = subprocess.run(
+            ["bash", os.path.join(XIAODOU_DIR, "xiaodou-warm-wait.sh")],
+            env=env_short, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(r3.stdout.strip(), "CONTINUE_WAIT")
+        with open(warm_path, encoding="utf-8") as f:
+            m3 = json.load(f)
+        self.assertEqual(m3["since"], old_since)
+        self.assertGreaterEqual(m3["activity"], now)
+        self.assertEqual(m1["since"], m1["activity"])
+
+    def test_check_sh_wait_flag_parsing(self):
+        check_sh = os.path.join(XIAODOU_DIR, "xiaodou-check.sh")
+        r_ok = subprocess.run(
+            ["bash", check_sh, "--no-ensure", "--wait", "0"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual(json.loads(r_ok.stdout.strip()),
+                         {"action": "no_work", "reason": "idle"})
+
+        r_bad = subprocess.run(
+            ["bash", check_sh, "--no-ensure", "--wait", "abc"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r_bad.returncode, 2)
 
     def test_warm_wait_detects_new_messages_within_seconds(self):
         env = dict(self.env, ILINK_WARM_IDLE="10", ILINK_WARM_CALL_CAP="10")

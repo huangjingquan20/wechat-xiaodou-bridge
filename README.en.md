@@ -21,13 +21,14 @@ Send this message to your Xiaodou assistant:
 Xiaodou follows [`AGENTS.md`](AGENTS.md) end-to-end:
 1. Clones this repository to persistent storage (`/home/user/wechat-xiaodou-bridge`) and runs `examples/xiaodou/xiaodou-setup.sh`.
 2. Runs non-blocking `examples/xiaodou/xiaodou-onboard.sh start`, renders a local `qrcode.png`, and shows it to you in chat.
-3. You scan the QR code in WeChat, send one message to the bot to bind as Owner, and reply "好了" — Xiaodou automatically starts the resident receiver (`daemon.py --queue-only`), sets up the hourly read-only Monitor (`poll_interval_secs=3600` — wakes immediately on unread messages with 0 idle token cost), and optionally adds staggered hourly daytime Crons (`0/15/30/45 0-17,23 * * *` UTC).
+3. You scan the QR code in WeChat, send one message to the bot to bind as Owner, and reply "好了" — Xiaodou automatically starts the resident receiver (`daemon.py --queue-only`), sets up the hourly read-only Monitor (`poll_interval_secs=3600` — wakes immediately on unread messages with 0 idle token cost), and progressively configures staggered 1-hour daytime relay Crons (`0/5/10/.../55 0,7-23 * * *` under `Asia/Shanghai`, or `0-17,23` under `UTC`) with 240s relay checks and 10-minute segmented warm-wait.
 
 ## Architecture Highlights (Adapted to `minExecInterval=3600s`)
 
-- **Platform-verified scheduling**: Both Cron and Monitor on Xiaodou enforce a hard `minExecInterval=3600s` (1 hour) and run in UTC.
+- **Platform-verified scheduling & timezone awareness**: Both Cron and Monitor on Xiaodou enforce a hard `minExecInterval=3600s` (1 hour); Cron receipts inject `Asia/Shanghai` (use `0,7-23` for 07:00–01:00 Beijing time, or `0-17,23` if `UTC`).
 - **Resident queue-only receiver (`daemon.py --queue-only`)**: persists inbound owner messages in `< 1s` under `state/ilink-queue.lock`, lights WeChat's "typing..." indicator immediately, and uses two-phase commit (`ilink-commit-pending.json`) so no message is silently lost.
-- **Immediate wake + ~5–15s warm replies**: `examples/xiaodou/xiaodou-monitor.sh` wakes immediately whenever unread messages exist (`pending_messages`, with `ILINK_MONITOR_PENDING_STALE_SECS=0` by default) while costing zero tokens when idle (`decision=silent`). Once woken, `examples/xiaodou/xiaodou-warm-wait.sh` keeps the session hot (1s poll, 210s single-call cap safely below Xiaodou's 300s Bash timeout) for ~5–15s follow-up replies.
+- **10–30s relay cold-start + 10-minute segmented warm replies**: `examples/xiaodou/xiaodou-check.sh` relays in the foreground for `240s` (`< 300s` Bash cap) inside staggered 1-hour Cron slots so most daytime messages wake Xiaodou within seconds of arrival. After each reply, `examples/xiaodou/xiaodou-warm-wait.sh` keeps the turn hot for **10 minutes** (`ILINK_WARM_IDLE=600`, segmented into `200s` calls via `CONTINUE_WAIT` + `--continue`) for ~5–15s follow-up replies.
+- **Zero-cost hourly watchdog (`examples/xiaodou/xiaodou-monitor.sh`)**: strictly read-only, wakes immediately on unread messages (`ILINK_MONITOR_PENDING_STALE_SECS=0`) and stays `decision=silent` (0 token cost) when idle.
 - **Optional 24/7 3–8s LLM mode (`XIAODOU_RECEIVER_MODE=llm`)**: set `XIAODOU_RECEIVER_MODE=llm` + `LLM_API_KEY` in `.env.xiaodou` to reply immediately via any OpenAI-compatible API while still syncing exchanges to `chatlog.md` and staying monitored by the 1h watchdog.
 - **Standalone modes preserved**: `daemon.py --echo`, `daemon.py --llm`, and `examples/muse-hook/` remain intact and tested.
 

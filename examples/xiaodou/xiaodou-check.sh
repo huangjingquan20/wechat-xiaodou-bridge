@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
-# Single entry point for Xiaodou's high-frequency Cron (07:00-01:00 every minute).
+# Single entry point for Xiaodou's staggered hourly Cron (and Monitor wake).
 #
 # What it does in one call:
-#   1. Ensures `daemon.py --queue-only` is alive (re-spawns via setsid if the VM
-#      was recycled or restarted).
-#   2. Runs `xiaodou_queue.py check --wait $ILINK_CRON_WAIT_SECS --auto-claim`:
+#   1. Ensures the resident receiver (`daemon.py --queue-only` or `--llm`) is
+#      alive (re-spawns via setsid if the VM was recycled or restarted).
+#   2. Runs `xiaodou_queue.py check --wait $WAIT_SECS --auto-claim`:
 #      - Returns immediately with `{"action":"no_work",...}` if a warm worker or
 #        another Cron waiter/processor is already active.
 #      - Returns immediately with `{"action":"work","claimed":true,"batch":...,"context":...}`
 #        when messages are waiting (atomically claiming them and loading cold-start
 #        context in the same round to minimize latency).
-#      - When idle, micro-waits up to ILINK_CRON_WAIT_SECS (default 45s) so a
-#        message arriving during the minute wakes Xiaodou within ~1s instead of
-#        waiting for the next minute's Cron.
+#      - When idle, relays in foreground up to ILINK_CRON_WAIT_SECS (default 240s,
+#        safely below Xiaodou's 300s Bash timeout) so a message arriving during
+#        the window wakes Xiaodou within ~1s.
 #
 # Optional flags:
-#   --no-wait        Override ILINK_CRON_WAIT_SECS to 0 (instant check)
+#   --no-wait        Override wait time to 0 (instant check)
+#   --wait <secs>    Explicitly set foreground wait seconds
 #   --no-auto-claim  Check only without claiming the pending queue
 #   --no-ensure      Skip auto-starting the background receiver
 set -euo pipefail
@@ -32,6 +33,20 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-wait)
       WAIT_SECS=0
+      ;;
+    --wait)
+      if [ "$#" -lt 2 ]; then
+        echo "--wait requires a seconds argument" >&2
+        exit 2
+      fi
+      case "$2" in
+        ''|*[!0-9]*)
+          echo "Invalid --wait value: $2" >&2
+          exit 2
+          ;;
+      esac
+      WAIT_SECS="$2"
+      shift
       ;;
     --no-auto-claim)
       AUTO_CLAIM=""

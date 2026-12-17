@@ -1,20 +1,32 @@
 #!/usr/bin/env bash
-# Xiaodou-tuned warm wait helper: keeps an active Xiaodou turn warm after a
-# reply so follow-up WeChat messages get ~5-15s replies without a cold start.
+# Xiaodou-tuned segmented warm wait helper: keeps an active Xiaodou turn warm
+# for up to ILINK_WARM_IDLE seconds (default 600s = 10 min) across safe
+# ILINK_WARM_CALL_CAP segments (default 200s < Xiaodou's 300s Bash timeout).
 #
-# Key differences from examples/muse-hook/ilink-warm-wait.sh:
-#   * Hard single-call cap (`ILINK_WARM_CALL_CAP`, default 210s) strictly below
-#     Xiaodou's 300s Bash tool call timeout so the tool never gets killed.
-#   * Faster queue detection (`ILINK_WARM_POLL`, default 1s vs 5s) for lower
-#     follow-up latency while only rewriting the heartbeat file every 10s.
-#   * Works even if `jq` is absent (automatically falls back to `python3`).
-#   * Loads unified persistent paths from `examples/xiaodou/env.sh`.
+# Usage:
+#   xiaodou-warm-wait.sh              # start or reset idle countdown after a reply
+#   xiaodou-warm-wait.sh --continue   # continue existing idle countdown after CONTINUE_WAIT
 #
 # Output (exactly one line on stdout):
-#   NEW_MESSAGES  new batch landed in ilink-pending.json -> call `claim` directly
-#   IDLE_TIMEOUT  quiet window (or call cap) elapsed -> end turn quietly
-#   TOTAL_CAP     whole warm session hit ILINK_WARM_TOTAL -> end turn quietly
+#   NEW_MESSAGES   new batch landed in ilink-pending.json -> call `claim` directly
+#   CONTINUE_WAIT  single-call cap (200s) reached before idle timeout -> re-run with `--continue`
+#   IDLE_TIMEOUT   quiet window elapsed -> end turn quietly
+#   TOTAL_CAP      whole warm session hit ILINK_WARM_TOTAL -> end turn quietly
 set -uo pipefail
+
+CONTINUE_MODE=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --continue)
+      CONTINUE_MODE=1
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
@@ -23,35 +35,30 @@ source "$SCRIPT_DIR/env.sh"
 STATE_DIR="$ILINK_HOOK_STATE_DIR"
 WARM="$STATE_DIR/ilink-warm.json"
 PENDING="$STATE_DIR/ilink-pending.json"
-IDLE="${ILINK_WARM_IDLE:-180}"
-CALL_CAP="${ILINK_WARM_CALL_CAP:-210}"
-TOTAL="${ILINK_WARM_TOTAL:-1500}"
+IDLE="${ILINK_WARM_IDLE:-600}"
+CALL_CAP="${ILINK_WARM_CALL_CAP:-200}"
+TOTAL="${ILINK_WARM_TOTAL:-1800}"
 POLL="${ILINK_WARM_POLL:-1}"
 HB_INTERVAL=10
-
-# Enforce single-call cap below Xiaodou's 300s Bash tool timeout.
-effective_idle="$IDLE"
-if [ "$effective_idle" -gt "$CALL_CAP" ] 2>/dev/null; then
-  effective_idle="$CALL_CAP"
-fi
 
 HAS_JQ=0
 if command -v jq >/dev/null 2>&1; then
   HAS_JQ=1
 fi
 
-read_warm_since() {
+read_warm_field() {
+  local field="$1"
   [ -f "$WARM" ] || return 0
   if [ "$HAS_JQ" = "1" ]; then
-    jq -r '.since // empty' "$WARM" 2>/dev/null || true
+    jq -r ".$field // empty" "$WARM" 2>/dev/null || true
   else
     python3 -c 'import json,sys
 try:
     d=json.load(open(sys.argv[1], encoding="utf-8"))
-    v=d.get("since")
+    v=d.get(sys.argv[2])
     if isinstance(v, int): print(v)
 except Exception:
-    pass' "$WARM" 2>/dev/null || true
+    pass' "$WARM" "$field" 2>/dev/null || true
   fi
 }
 
@@ -89,16 +96,28 @@ os.replace(tmp, dst)' "$since" "$activity" "$now_ts" "$cap" "$tmp" "$WARM" 2>/de
 
 now_s=$(date +%s)
 since="$now_s"
-prev="$(read_warm_since)"
-case "$prev" in
+prev_since="$(read_warm_field since)"
+case "$prev_since" in
   ''|*[!0-9]*) ;;
-  *) since="$prev" ;;
+  *) since="$prev_since" ;;
 esac
 
 activity="$now_s"
+if [ "$CONTINUE_MODE" = "1" ]; then
+  prev_activity="$(read_warm_field activity)"
+  case "$prev_activity" in
+    ''|*[!0-9]*) ;;
+    *) activity="$prev_activity" ;;
+  esac
+fi
+
 cap=$((since + TOTAL))
-deadline=$((activity + effective_idle))
+idle_deadline=$((activity + IDLE))
+call_deadline=$((now_s + CALL_CAP))
+
+deadline="$idle_deadline"
 [ "$deadline" -gt "$cap" ] && deadline="$cap"
+[ "$deadline" -gt "$call_deadline" ] && deadline="$call_deadline"
 
 write_marker "$now_s"
 last_hb="$now_s"
@@ -111,19 +130,24 @@ while :; do
       ''|*[!0-9]*) cnt=0 ;;
     esac
     if [ "$cnt" -gt 0 ]; then
-      # Refresh heartbeat once and keep the marker so overlapping Cron runs
-      # stay quiet while this warm worker claims and answers the batch.
+      # Refresh heartbeat once and keep the marker so overlapping Cron/Monitor
+      # runs stay quiet while this warm worker claims and answers the batch.
       write_marker "$n"
       echo "NEW_MESSAGES"
       exit 0
     fi
   fi
   if [ "$n" -ge "$deadline" ]; then
-    rm -f "$WARM"
     if [ "$n" -ge "$cap" ]; then
+      rm -f "$WARM"
       echo "TOTAL_CAP"
-    else
+    elif [ "$n" -ge "$idle_deadline" ]; then
+      rm -f "$WARM"
       echo "IDLE_TIMEOUT"
+    else
+      # Hit single-call cap before idle timeout/total cap: keep marker alive.
+      write_marker "$n"
+      echo "CONTINUE_WAIT"
     fi
     exit 0
   fi

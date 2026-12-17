@@ -64,14 +64,16 @@ bash /home/user/wechat-xiaodou-bridge/examples/xiaodou/xiaodou-onboard.sh status
 
 ---
 
-## 2. 启动小豆专属驱动（常驻收信 + 1 小时 Monitor 保底唤醒 + 可选错峰 Cron / 即时 LLM）
+## 2. 启动小豆专属驱动（常驻收信 + 1 小时 Monitor 保底 + 错峰接力 Cron + 10 分钟热态守候）
 
 以下 `<REPO>` 替换为实际仓库绝对路径（默认 `/home/user/wechat-xiaodou-bridge`）。
 
-> **小豆平台硬限制说明（实测已确认）**：
-> - 小豆的 **Cron 和 Monitor 均强制要求最小执行间隔 `>= 3600` 秒（1 小时）**，任何小于 1 小时的 Cron（例如 `* * * * *`）都会被平台以 `code=623030002 (minExecInterval=3600 second)` 拒绝创建；
-> - 定时任务默认按 **UTC 时区** 运行（北京时间 `07:00–01:00` 对应 UTC `23:00–17:59`，即小时列表 `0-17,23`）。
-> - 因此**严禁尝试创建每分钟或每 5 分钟 Cron**，请严格按下方受支持的方案部署。
+> **小豆平台硬限制与时区规则（实测已确认）**：
+> - **最小间隔硬限制**：Cron 和 Monitor 均强制要求最小执行间隔 `>= 3600` 秒（1 小时），任何小于 1 小时的表达式都会被 `code=623030002 (minExecInterval=3600 second)` 拒绝；
+> - **Cron 时区以创建回执的 `timezone` 字段为准**（实测小豆 Cron 默认注入 `Asia/Shanghai`，而 Monitor 默认为 `UTC`；表达式内禁止写 `TZID` / `+08:00`）：
+>   - 若 Cron 回执 `timezone` 为 **`Asia/Shanghai`**：北京时间 `07:00–01:00` 小时段**必须写 `0,7-23`**（如果以前误写成 `0-17,23` 会漏掉晚上 `18:00–22:59`，请立即修正！）；
+>   - 若 Cron 回执 `timezone` 为 **`UTC`**：北京时间 `07:00–01:00` 小时段写 `0-17,23`。
+> - **单次 Bash 调用上限 `300` 秒**：长守候必须控制在 300 秒以内，本仓库热态脚本已自动按 `200` 秒分段接力（输出 `CONTINUE_WAIT` 时传 `--continue` 续接），凑齐 10 分钟热态守候而永不触发超时强杀。
 
 ### 2.1 停掉旧测试进程并拉起常驻收信引擎
 
@@ -87,7 +89,7 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
 - 收到主人消息 **< 1 秒**锁内合并落盘到 `state/ilink-pending.json`，立刻点亮微信“正在输入...”；
 - 使用两段式提交与 `state/ilink-commit-pending.json` 待补交账本，绝不静默丢消息。
 
-### 2.2 创建核心全天 1 小时 Monitor（0 空转消耗保活 + 有消息立刻唤醒）
+### 2.2 创建全天 1 小时静默巡检 Monitor（0 空转消耗保活 + 积压保底唤醒）
 
 使用你的 Monitor 工具创建一条监控任务（既是保活看门狗，也是小豆本体的保底消息唤醒器）：
 
@@ -103,41 +105,47 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
   - 若 `reason` 包含 `pending_messages`、`pending_backlog` 或 `processing_stuck`：
     1. 立即执行 `bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait` 一步原子认领并加载冷启动上下文；
     2. 若输出 `action == "work"`，按第 3 节「单批消息处理契约」完成思考、发前 `recheck`、幂等发送与 `complete` 落盘；
-    3. 本批 `complete` 后立刻进入热态守候 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh`：若输出 `NEW_MESSAGES`，调用 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim` 认领下一批直接秒回（~5–15 秒连聊，无需重读上下文）并继续循环；直到输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 安静结束本轮。
+    3. 本批 `complete` 后立刻进入 **10 分钟分段热态守候**：
+       - 运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh`；
+       - 若输出 `NEW_MESSAGES`：调 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim` 认领下一批回复并 `complete`，然后重跑无参数的 `xiaodou-warm-wait.sh` 重置 10 分钟倒计时；
+       - 若输出 `CONTINUE_WAIT`：说明当前 200 秒安全段到点、但 10 分钟热态窗口还没结束，立即运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue` 无缝续接；
+       - 若输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP`：安静结束本轮。
   - 若包含 `token_expired`：在主聊天提醒主人微信登录态已过期，按第 1 步跑 `xiaodou-onboard.sh start --force` 发新二维码给主人重扫。
   - 若包含 `pending_corrupt` 或 `send_ledger_corrupt`：在主聊天如实向主人报告文件路径以便排查。
 
-### 2.3 可选白天提速：创建错峰 1 小时 Cron 组（仅当主人使用小豆本体回复且希望缩短首条等待时）
+### 2.3 白天极速提速：错峰 1 小时接力 Cron 组（冷启动 ~10–30 秒 + 10 分钟热态）
 
-由于平台限制**单条 Cron 间隔必须 ≥ 3600 秒**，如需用**小豆本体**将白天冷启动等待从最长 60 分钟压缩到约 **15 分钟内**，可创建最多 4 条**互不冲突的小时级错峰 Cron**（每条自身间隔严格等于 1 小时；以下为 UTC 时间覆盖北京时间 `07:00–01:00`，若你的 Cron 工具显式支持 `+08:00` 时区可把小时段写为 `0,7-23`）：
+利用「**每条 Cron 自身间隔严格等于 1 小时（完全合规） + 前台安全接力守候 240 秒（`< 300s` Bash 上限）**」的接力机制，在不违反 `minExecInterval=3600` 的前提下覆盖白天时段：
 
-1. `0 0-17,23 * * *`
-2. `15 0-17,23 * * *`
-3. `30 0-17,23 * * *`
-4. `45 0-17,23 * * *`
+- **小时段选择（先试建 1 条确认回执里的 `timezone`）**：
+  - 回执 `timezone` 为 `Asia/Shanghai` → 小时段写 **`0,7-23`**（覆盖北京时间 `07:00–01:00`；若之前已用 `0-17,23` 建过请修改为 `0,7-23`）；
+  - 回执 `timezone` 为 `UTC` → 小时段写 `0-17,23`。
+- **分 3 批渐进创建最多 12 条错峰 1 小时 Cron（遇配额上限即停、绝不报错失败）**：
+  1. **第 1 批（4 条，每 15 分钟一班）**：分钟 `0`、`15`、`30`、`45`（例如 `0 0,7-23 * * *`、`15 0,7-23 * * *`、`30 0,7-23 * * *`、`45 0,7-23 * * *`）；
+  2. **第 2 批（加至 8 条）**：分钟 `5`、`20`、`35`、`50`；
+  3. **第 3 批（加至 12 条，每 5 分钟接力，配合 240 秒接力守候覆盖每小时 ~80% 时段实现 10–30 秒冷启动）**：分钟 `10`、`25`、`40`、`55`。
+  > 如平台对 Active Cron 条数设限导致某批报错，**保留前面已建好的均匀分布条数即可**（4 条/8 条/12 条均为完美均匀分布），绝不把触及配额上限视为部署失败。
 
-（如需全天 24 小时均每 15 分钟巡检，可写成 `0 * * * *` / `15 * * * *` / `30 * * * *` / `45 * * * *`。）
-
-- **任务数量上限兜底原则**：如果平台对 Cron 任务总数有配额限制导致部分创建失败，**保留已创建成功的条数即可，绝不把触及数量上限视为部署失败**——第 2.2 节的 1 小时 Monitor 永远作为保底防线。
 - **错峰 Cron 执行提示词（原样配置，替换 `<REPO>`）**：
 
 ```text
-执行微信消息桥接巡检与回复（路径 <REPO>）：
-1. 立即运行：bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
-   （自动保活收信进程；无新消息或已有热态 Worker 值守时立刻返回 no_work；有待处理消息时一步原子认领并返回批量消息与冷启动上下文。）
+执行微信消息桥接接力巡检与回复（路径 <REPO>）：
+1. 立即运行：bash <REPO>/examples/xiaodou/xiaodou-check.sh
+   （自动保活收信进程；若已有热态 Worker 或其他接力 Cron 在守候则毫秒级返回 no_work；空闲时在前台安全守候最多 240 秒，期间收到微信 1 秒内原子认领并返回批量消息与冷启动上下文。）
 2. 解析输出的 JSON：
    - 若 action == "no_work"：立刻安静结束本轮，不要发任何多余消息或调用其他工具。
    - 若 action == "alert"：按 <REPO>/AGENTS.md 第 3.8 节告警条款，用一句话在主聊天汇报（如 token 过期提醒重新扫码），然后结束本轮。
    - 若 action == "work"：按 <REPO>/AGENTS.md 第 3 节「单批消息处理契约」完成思考、发前 recheck、幂等发送与 complete 落盘。
-3. 本批发送并 complete 后，不要立刻退出，运行热态守候：
-   bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh
-   - 输出 NEW_MESSAGES：运行 python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim 认领下一批消息（无需重读 chatlog/shared-context，上下文已热），按第 3 节回复并 complete 后再次进入 xiaodou-warm-wait.sh 循环。
+3. 本批发送并 complete 后，进入 10 分钟分段热态守候循环：
+   运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh
+   - 输出 NEW_MESSAGES：运行 python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim 认领下一批（无需重读上下文），回复并 complete 后重新运行无参数的 xiaodou-warm-wait.sh 重置 10 分钟倒计时；
+   - 输出 CONTINUE_WAIT：运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue 续接当前 10 分钟守候；
    - 输出 IDLE_TIMEOUT 或 TOTAL_CAP：安静结束本轮。
 ```
 
 ### 2.4 可选 24 小时 3–8 秒即时回复模式（`XIAODOU_RECEIVER_MODE=llm`）
 
-因为平台限制小豆本体冷启动唤醒间隔 ≥ 1 小时（错峰 Cron 下约 15 分钟），如果主人明确要求**随时发微信都能 3–8 秒内直接秒回**且愿意提供任意 OpenAI 兼容大模型 API Key（如火山方舟豆包 / DeepSeek / 通义千问等），可在 `<REPO>/.env.xiaodou` 中加入：
+如果主人明确要求**全天 24 小时任意时刻发微信都能 3–8 秒直接秒回**（不受平台 1 小时调度限制），且愿意提供任意 OpenAI 兼容大模型 API Key（如火山方舟豆包 / DeepSeek / 通义千问等），可在 `<REPO>/.env.xiaodou` 中加入：
 
 ```bash
 XIAODOU_RECEIVER_MODE=llm
@@ -165,7 +173,7 @@ source <REPO>/examples/xiaodou/env.sh && python3 ilink.py health
 bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 ```
 
-若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，立刻按第 3 节回复并进入热态守候；确认 `verdict: OK` 且收信进程在运行后，告诉主人：“微信已全部接入完成！并说明当前已配好 1 小时保底 Monitor（以及错峰定时巡检/热态连聊模式），现在可以直接在微信里给我发条消息试试～”
+若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，立刻按第 3 节回复并进入 `xiaodou-warm-wait.sh` 10 分钟热态守候；确认 `verdict: OK` 且收信进程在运行后，告诉主人：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + 错峰接力 Cron + 10 分钟热态连聊（并说明实际建成了几条 Cron 以及核实后的时区），现在可以直接在微信里给我发条消息试试～”
 
 ---
 

@@ -29,15 +29,19 @@ export ILINK_HOOK_STATE_DIR="${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$ILINK_
 export ILINK_CLIENT="${ILINK_CLIENT:-$ILINK_REPO_DIR/ilink.py}"
 export ILINK_BRIDGE_NAME="${ILINK_BRIDGE_NAME:-小豆微信桥接}"
 
-# Micro-wait window (seconds) for `xiaodou-check.sh` when invoked by Cron/manual check.
-# Set to 0 when Cron runs hourly (`minExecInterval=3600` on Xiaodou); can be
-# overridden in `.env.xiaodou` if needed.
-export ILINK_CRON_WAIT_SECS="${ILINK_CRON_WAIT_SECS:-45}"
+# Relay foreground wait window (seconds) for `xiaodou-check.sh` inside staggered
+# 1-hour Cron turns (240s safely stays below Xiaodou's 300s Bash tool timeout).
+# Pass `--no-wait` (or `--wait 0`) when running an instant check from Monitor.
+export ILINK_CRON_WAIT_SECS="${ILINK_CRON_WAIT_SECS:-240}"
 
-# Warm-wait tuning for Xiaodou's 300s single Bash tool call timeout.
-export ILINK_WARM_IDLE="${ILINK_WARM_IDLE:-180}"
-export ILINK_WARM_CALL_CAP="${ILINK_WARM_CALL_CAP:-210}"
-export ILINK_WARM_TOTAL="${ILINK_WARM_TOTAL:-1500}"
+# Segmented warm-wait tuning for Xiaodou's 300s single Bash tool call timeout:
+#   ILINK_WARM_IDLE=600      -> 10-minute idle follow-up window per reply
+#   ILINK_WARM_CALL_CAP=200  -> each Bash call caps at 200s (< 300s) and prints
+#                               CONTINUE_WAIT so `--continue` chains smoothly
+#   ILINK_WARM_TOTAL=1800    -> 30-minute total continuous warm session cap
+export ILINK_WARM_IDLE="${ILINK_WARM_IDLE:-600}"
+export ILINK_WARM_CALL_CAP="${ILINK_WARM_CALL_CAP:-200}"
+export ILINK_WARM_TOTAL="${ILINK_WARM_TOTAL:-1800}"
 export ILINK_WARM_POLL="${ILINK_WARM_POLL:-1}"
 
 # Receiver mode:

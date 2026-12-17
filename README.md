@@ -24,17 +24,17 @@
 
 1. **自动拉取与初始化**：小豆自动把仓库克隆到持久化盘 `/home/user/wechat-xiaodou-bridge`，安装依赖并完成预检；
 2. **发二维码给你扫码**：小豆通过非阻塞引导脚本生成本地二维码图片发到聊天里（绝不卡死超时），你用手机微信扫一扫并点确认，顺手给机器人发任意一条消息（收到 4 条欢迎消息即绑定 Owner）；
-3. **自动上线**：你回小豆一句「好了」，小豆自动拉起常驻收信引擎、配置 **1 小时保底静默 Monitor（有消息立刻唤醒，空转 0 消耗）** 与可选的 **错峰小时级 Cron**，并进入热态连聊模式，直接开聊！
+3. **自动上线**：你回小豆一句「好了」，小豆自动拉起常驻收信引擎、配置 **1 小时保底静默 Monitor（有消息立刻唤醒，空转 0 消耗）** 与 **白天错峰接力 Cron 组**，并进入 **10 分钟分段热态守候**，直接开聊！
 
 > **如果你之前在小豆云电脑里已经扫码绑定过旧版桥接**：在仓库根目录放一个 `.env.xiaodou` 指向原来的 `ILINK_DATA_DIR`（含 `session.json` 和 `owner.json`），`xiaodou-onboard.sh` 会自动识别已有登录态，**免重扫、免重绑**直接升级。
 
 ---
 
-## 架构设计：为什么适配小豆会遇到 `minExecInterval=3600` 限制？
+## 架构设计：如何在 `minExecInterval=3600` 限制下做到 10–30 秒级快回？
 
-经云电脑实测确认，字节小豆平台对 **Monitor 和 Cron 的最小间隔都硬限制为 `3600` 秒（1 小时）**（小于 1 小时的 Cron 会报错 `code=623030002` 被拒绝），且默认按 UTC 时区调度、单次 Bash 超时 300 秒。
+经云电脑实测确认，字节小豆平台对 **Monitor 和 Cron 的最小间隔都硬限制为 `3600` 秒（1 小时）**（小于 1 小时的 Cron 会报错 `code=623030002`），Cron 默认按 **`Asia/Shanghai` 时区**注入（Monitor 为 `UTC`），单次 Bash 调用上限 `300` 秒。
 
-针对这一实测边界，本仓库提供两种互补运行模式（均已内置并共享同一套队列、锁与 `chatlog.md`）：
+为此，本仓库设计了 **「错峰合法接力 + 分段 10 分钟热态」** 机制（也支持一键切 `llm` 模式全天候秒回）：
 
 ```text
 微信消息 ──> 腾讯 iLink ──getupdates 长轮询──> daemon.py（setsid 常驻后台）
@@ -45,23 +45,23 @@
               state/ilink-pending.json                           XIAODOU_RECEIVER_MODE=llm
                          │                                       （3–8 秒即时回复 + 同步写 chatlog.md）
         ┌────────────────┴────────────────┐
-        ▼ 全天 1 小时 Monitor（0 消耗）    ▼ 白天错峰 1 小时 Cron 组（可选）
-  xiaodou-monitor.sh                0/15/30/45 0-17,23 * * *（UTC）
-   · 严格只读、不留子进程              · 每条本身 >= 3600s 合规
-   · 空闲 decision=silent             · 冷启动压缩到 ~15 分钟
-   · 有未读/掉线/过期立即 wake          · 调 xiaodou-check.sh --no-wait
+        ▼ 全天 1 小时 Monitor（0 消耗）    ▼ 白天错峰 1 小时接力 Cron 组（最多 12 条）
+  xiaodou-monitor.sh                0/5/10/.../55 0,7-23 * * *（Asia/Shanghai）
+   · 严格只读、不留子进程              · 每条间隔均 = 3600s 完全合规
+   · 空闲 decision=silent             · 调 xiaodou-check.sh 前台轻守 240s（<300s）
+   · 有未读/掉线/过期立即 wake          · 消息落地 1s 内认领，覆盖 ~80% 白天时段
         │                                 │
         └────────────────┬────────────────┘
                          ▼
-         xiaodou-warm-wait.sh（热态连聊：1s 轮询，210s 单次封顶 < 300s）
-         · 一旦唤醒进入对话，后续追问 ~5–15 秒秒回（最长持续 25 分钟）
+   xiaodou-warm-wait.sh（10 分钟热态连聊：每段 200s < 300s，CONTINUE_WAIT + --continue 无缝续接）
+   · 回复后连续 10 分钟内发追问，1 秒轮询检出并 ~5–15 秒秒回（最长持续 30 分钟）
 ```
 
 | 方案 / 环节 | 模式 A：小豆本体回复（默认） | 模式 B：`XIAODOU_RECEIVER_MODE=llm`（可选） |
 | --- | --- | --- |
 | **谁来思考回复** | **小豆本体**（可用小豆自带工具/联网/连接器/记忆） | 任意 OpenAI 兼容 API（火山方舟豆包 / DeepSeek 等） |
-| **冷启动首条等待** | 仅 1h Monitor 时最长 60 分钟；配合 4 条错峰 Cron 时 **约 15 分钟内** | **随时 3–8 秒直接秒回**（`LLM_MERGE_WINDOW=3`） |
-| **聊起来后的追问** | **约 5–15 秒秒回**（`xiaodou-warm-wait.sh` 1s 热态守候，最长 25 分钟） | **约 3–8 秒秒回** |
+| **冷启动首条等待** | 12 条接力（每条守 240s）下 **约 80% 时段 10–30 秒级命中**，最差 1 分钟 | **随时 3–8 秒直接秒回**（`LLM_MERGE_WINDOW=3`） |
+| **聊起来后的追问** | **10 分钟内 ~5–15 秒秒回**（`200s × 3` 分段热态守候，单局最长 30 分钟） | **约 3–8 秒秒回** |
 | **闲置额外消耗** | Monitor 闲置 `decision=silent` **0 消耗** | 0 小豆额度消耗，仅按实际消息调外部 API |
 | **对话记录与保活** | 写入 `chatlog.md` + `memory-events.jsonl`，1h Monitor 保活 | 同样自动写入 `chatlog.md`，1h Monitor 保活 |
 
@@ -86,12 +86,12 @@
 
 ---
 
-## 小豆定时任务配置速查（已严格适配 `minExecInterval=3600s` + UTC 时区）
+## 小豆定时任务配置速查（已严格适配 `minExecInterval=3600s` + 时区回执）
 
 | 任务类型 | 频率 / 参数 | 执行内容 | 作用 |
 | --- | --- | --- | --- |
 | **全天保活 + 唤醒 Monitor（必配）** | `poll_interval_secs=3600`（每 1 小时），`script_timeout_secs=60` | `bash <REPO>/examples/xiaodou/xiaodou-monitor.sh`（严格只读） | 0 消耗巡检；有未读消息、收信掉线或 Token 过期立即唤醒 |
-| **白天错峰 Cron（可选，最多 4 条）** | `0/15/30/45 0-17,23 * * *`（UTC，对应北京 `07:00–01:00`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait` + 热态守候 `xiaodou-warm-wait.sh` | 每条间隔均 ≥ 1 小时合规，白天冷启动缩短至 ~15 分钟内 |
+| **白天错峰接力 Cron（最多 12 条，渐进创建）** | `0/5/10/.../55 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-17,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh` + 分段热态 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，240s 接力守候 + 10 分钟热态连聊 |
 | **月度运维 Cron（可选）** | `0 4 1 * *`（每月 1 日 04:00） | `rotate-chatlog` + `prune-media` | 归档往月聊天记录并清理过期媒体 |
 
 ---
@@ -110,11 +110,11 @@ bash examples/xiaodou/xiaodou-receiver.sh status      # 查看运行状态与心
 bash examples/xiaodou/xiaodou-receiver.sh restart     # 重启收信进程
 bash examples/xiaodou/xiaodou-receiver.sh stop        # 停止收信进程
 
-# 队列与巡检（Monitor / Cron 入口）
-bash examples/xiaodou/xiaodou-check.sh --no-wait      # 立即快检并原子认领（推荐）
-bash examples/xiaodou/xiaodou-check.sh                # 带 45s 微守候的检查
+# 队列与巡检（Cron / Monitor 入口）
+bash examples/xiaodou/xiaodou-check.sh                # 默认 240s 接力守候并一步原子认领
+bash examples/xiaodou/xiaodou-check.sh --no-wait      # 0 秒立即快检并原子认领
 bash examples/xiaodou/xiaodou-monitor.sh              # 1 小时 Monitor 只读巡检（decision=silent|wake）
-bash examples/xiaodou/xiaodou-warm-wait.sh            # 热态守候（NEW_MESSAGES / IDLE_TIMEOUT / TOTAL_CAP）
+bash examples/xiaodou/xiaodou-warm-wait.sh            # 10 分钟分段热态守候（支持 CONTINUE_WAIT + --continue）
 
 # 运维自检（先 source examples/xiaodou/env.sh）
 source examples/xiaodou/env.sh

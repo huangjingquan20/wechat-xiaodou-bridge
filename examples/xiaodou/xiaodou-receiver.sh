@@ -64,11 +64,29 @@ ensure_receiver() {
     stop_receiver >/dev/null || true
   fi
 
+  local mode_flag="--queue-only"
+  case "${XIAODOU_RECEIVER_MODE:-queue}" in
+    queue)
+      mode_flag="--queue-only"
+      ;;
+    llm)
+      if [ -z "${LLM_API_KEY:-}" ]; then
+        echo "RECEIVER_START_FAILED: XIAODOU_RECEIVER_MODE=llm requires LLM_API_KEY in .env.xiaodou or env" >&2
+        return 1
+      fi
+      mode_flag="--llm"
+      ;;
+    *)
+      echo "RECEIVER_START_FAILED: unknown XIAODOU_RECEIVER_MODE=${XIAODOU_RECEIVER_MODE}" >&2
+      return 1
+      ;;
+  esac
+
   trim_log
   if command -v setsid >/dev/null 2>&1; then
-    setsid python3 "$ILINK_REPO_DIR/daemon.py" --queue-only >> "$LOG_FILE" 2>&1 < /dev/null &
+    setsid python3 "$ILINK_REPO_DIR/daemon.py" "$mode_flag" >> "$LOG_FILE" 2>&1 < /dev/null &
   else
-    nohup python3 "$ILINK_REPO_DIR/daemon.py" --queue-only >> "$LOG_FILE" 2>&1 < /dev/null &
+    nohup python3 "$ILINK_REPO_DIR/daemon.py" "$mode_flag" >> "$LOG_FILE" 2>&1 < /dev/null &
   fi
   local spawned_pid=$!
 

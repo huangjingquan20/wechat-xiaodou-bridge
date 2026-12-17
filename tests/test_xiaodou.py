@@ -236,6 +236,58 @@ class QueueOnlyReceiverTest(unittest.TestCase):
             ilink.SEEN_FILE = old_seen
             ilink.SEND_LEDGER_FILE = old_ledger
 
+    def test_llm_mode_appends_chatlog_and_touches_receiver_heartbeat(self):
+        msgs = [{
+            "from_user_id": "u1", "context_token": "c1",
+            "text": "在吗\n你是谁", "message_id": "llm-m1",
+        }]
+        fake_ok = mock.Mock(returncode=0, stdout="SEND_OK", stderr="")
+        with mock.patch.dict(os.environ, {
+            "ILINK_DATA_DIR": self.data,
+            "ILINK_HOOK_STATE_DIR": self.state,
+        }), mock.patch.object(
+            daemon, "llm_reply", return_value="我在呢，是小豆分身！"
+        ), mock.patch.object(
+            daemon.subprocess, "run", return_value=fake_ok
+        ):
+            daemon.handle_burst(msgs, llm=True)
+
+        chatlog_path = os.path.join(self.data, "chatlog.md")
+        self.assertTrue(os.path.exists(chatlog_path))
+        with open(chatlog_path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("] 用户：在吗 你是谁", content)
+        self.assertIn("] 我：我在呢，是小豆分身！", content)
+
+        r_stats = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "ilink.py"), "stats"],
+            capture_output=True, text=True,
+            env=dict(os.environ, ILINK_DATA_DIR=self.data,
+                     ILINK_HOOK_STATE_DIR=self.state),
+            timeout=15,
+        )
+        self.assertEqual(r_stats.returncode, 0)
+        self.assertIn("chatlog today: 1 user / 1 bot lines", r_stats.stdout)
+
+        # main() in --llm mode touches ilink-receiver-heartbeat and cleans pid on exit.
+        orig_argv = sys.argv
+        sys.argv = ["daemon.py", "--llm"]
+        self.addCleanup(setattr, sys, "argv", orig_argv)
+        with mock.patch.dict(os.environ, {
+            "ILINK_DATA_DIR": self.data,
+            "ILINK_HOOK_STATE_DIR": self.state,
+        }), mock.patch.object(daemon, "LLM_API_KEY", "test-key"), \
+                mock.patch.object(daemon, "acquire_driver_lock_or_exit", return_value=None), \
+                mock.patch.object(daemon, "poll_once", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                daemon.main()
+        self.assertTrue(os.path.exists(
+            os.path.join(self.state, "ilink-receiver-heartbeat")))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, "ilink-heartbeat")))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, "ilink-receiver.pid")))
+
 
 class XiaodouQueueCliTest(unittest.TestCase):
     def setUp(self):
@@ -445,6 +497,49 @@ class XiaodouQueueCliTest(unittest.TestCase):
         self.assertIn("receiver_down", reasons)
         self.assertIn("pending_backlog", reasons)
         self.assertIn("token_expired", reasons)
+
+    def test_monitor_wakes_immediately_on_fresh_pending_unless_warm_or_processing(self):
+        pend = os.path.join(self.state, "ilink-pending.json")
+        with open(pend, "w", encoding="utf-8") as f:
+            json.dump({"msgs": [{"message_id": "fresh-1", "text": "在吗"}]}, f)
+        now = int(time.time()) + 5
+        os.utime(pend, (now - 5, now - 5))
+
+        with mock.patch.object(
+            xq, "get_receiver_status",
+            return_value={"running": True, "lock_held": True, "stale": False},
+        ):
+            # 1. Idle: fresh pending (5s old) wakes immediately with pending_messages.
+            decision, reasons, _ = xq.evaluate_monitor_check(
+                self.state, self.data, offline=True, now=now,
+                health_runner=lambda: (0, "verdict: OK"),
+            )
+            self.assertEqual(decision, "wake")
+            self.assertEqual(reasons, ["pending_messages"])
+
+            # 2. Active warm worker: stays silent so Monitor does not double-wake.
+            warm = os.path.join(self.state, "ilink-warm.json")
+            with open(warm, "w", encoding="utf-8") as f:
+                json.dump({"since": now - 10, "activity": now - 5,
+                           "heartbeat": now - 2, "until": now + 600}, f)
+            decision_warm, reasons_warm, _ = xq.evaluate_monitor_check(
+                self.state, self.data, offline=True, now=now,
+                health_runner=lambda: (0, "verdict: OK"),
+            )
+            self.assertEqual(decision_warm, "silent")
+            self.assertEqual(reasons_warm, [])
+            os.remove(warm)
+
+            # 3. Fresh processing in flight: stays silent.
+            proc = os.path.join(self.state, "ilink-processing.json")
+            with open(proc, "w", encoding="utf-8") as f:
+                json.dump({"msgs": [{"message_id": "in-flight"}]}, f)
+            decision_proc, reasons_proc, _ = xq.evaluate_monitor_check(
+                self.state, self.data, offline=True, now=now,
+                health_runner=lambda: (0, "verdict: OK"),
+            )
+            self.assertEqual(decision_proc, "silent")
+            self.assertEqual(reasons_proc, [])
 
 
 @unittest.skipUnless(

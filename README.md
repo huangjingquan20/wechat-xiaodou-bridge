@@ -24,49 +24,46 @@
 
 1. **自动拉取与初始化**：小豆自动把仓库克隆到持久化盘 `/home/user/wechat-xiaodou-bridge`，安装依赖并完成预检；
 2. **发二维码给你扫码**：小豆通过非阻塞引导脚本生成本地二维码图片发到聊天里（绝不卡死超时），你用手机微信扫一扫并点确认，顺手给机器人发任意一条消息（收到 4 条欢迎消息即绑定 Owner）；
-3. **自动上线**：你回小豆一句「好了」，小豆自动拉起常驻收信引擎、配置 `07:00–01:00` 高频 Cron 与全天 1 小时静默保活 Monitor，直接开聊！
+3. **自动上线**：你回小豆一句「好了」，小豆自动拉起常驻收信引擎、配置 **1 小时保底静默 Monitor（有消息立刻唤醒，空转 0 消耗）** 与可选的 **错峰小时级 Cron**，并进入热态连聊模式，直接开聊！
 
 > **如果你之前在小豆云电脑里已经扫码绑定过旧版桥接**：在仓库根目录放一个 `.env.xiaodou` 指向原来的 `ILINK_DATA_DIR`（含 `session.json` 和 `owner.json`），`xiaodou-onboard.sh` 会自动识别已有登录态，**免重扫、免重绑**直接升级。
 
 ---
 
-## 为什么这套改造能把小豆回复压到 ~10–15 秒？
+## 架构设计：为什么适配小豆会遇到 `minExecInterval=3600` 限制？
 
-小豆云电脑（Ubuntu 22.04 容器）没有 `systemd` 和 5 秒原生 Hook，`Monitor` 最短硬限制 1 小时（3600s），`Cron` 最短 1 分钟，单次 Bash 调用上限 300 秒。如果直接拿普通 Cron 轮询，冷启动平均要等 40–70 秒。
+经云电脑实测确认，字节小豆平台对 **Monitor 和 Cron 的最小间隔都硬限制为 `3600` 秒（1 小时）**（小于 1 小时的 Cron 会报错 `code=623030002` 被拒绝），且默认按 UTC 时区调度、单次 Bash 超时 300 秒。
 
-本项目通过 **三层协同架构** 在完全遵守小豆平台边界的前提下，实现接近即时的微信回复体验：
+针对这一实测边界，本仓库提供两种互补运行模式（均已内置并共享同一套队列、锁与 `chatlog.md`）：
 
 ```text
-微信消息 ──> 腾讯 iLink ──getupdates 长轮询──> daemon.py --queue-only（setsid 后台常驻）
-                                                  │ <1s 原子落盘 + 立刻点亮“正在输入...”
+微信消息 ──> 腾讯 iLink ──getupdates 长轮询──> daemon.py（setsid 常驻后台）
+                                                  │ <1s 落盘 + 秒亮“正在输入...”
                                                   ▼
-                                        state/ilink-pending.json（/home/user 持久化盘）
-                                                  │
-        ┌─────────────────────────────────────────┴────────────────────────────────┐
-        ▼ 白天 07:00–01:00（每 1 分钟 Cron）                                        ▼ 全天 24h（每 1 小时 Monitor）
-  examples/xiaodou/xiaodou-check.sh                                        examples/xiaodou/xiaodou-monitor.sh
-   · 自动保活收信进程（容器重启自动 setsid 拉起）                             · 严格只读、不留后台子进程
-   · 有热态 Worker 时毫秒级返回 no_work                                       · 正常 decision=silent（0 消耗）
-   · 空闲时微守候 45s（ilink-cron-wait.lock 防重叠）                          · 挂了/过期 decision=wake 唤醒自愈
-   · 消息落地 1s 内一步原子认领 + 载入最近聊天与共享记忆
-        │
-        ▼
-  小豆本体思考回复（发前 recheck 合并连发 -> send --key 幂等防重 -> complete 落盘记忆）
-        │
-        ▼
-  examples/xiaodou/xiaodou-warm-wait.sh（轮询 1s、空闲 180s、单次调用硬上限 210s < 300s）
-   · NEW_MESSAGES -> 跳过冷启动重读，直接认领秒回（~5–15 秒）
-   · IDLE_TIMEOUT / TOTAL_CAP -> 安静退场
+                         ┌────────────────────────┴────────────────────────┐
+                         ▼ 模式 A（默认）：小豆本体回复                    ▼ 模式 B（可选）：LLM API 秒回
+              state/ilink-pending.json                           XIAODOU_RECEIVER_MODE=llm
+                         │                                       （3–8 秒即时回复 + 同步写 chatlog.md）
+        ┌────────────────┴────────────────┐
+        ▼ 全天 1 小时 Monitor（0 消耗）    ▼ 白天错峰 1 小时 Cron 组（可选）
+  xiaodou-monitor.sh                0/15/30/45 0-17,23 * * *（UTC）
+   · 严格只读、不留子进程              · 每条本身 >= 3600s 合规
+   · 空闲 decision=silent             · 冷启动压缩到 ~15 分钟
+   · 有未读/掉线/过期立即 wake          · 调 xiaodou-check.sh --no-wait
+        │                                 │
+        └────────────────┬────────────────┘
+                         ▼
+         xiaodou-warm-wait.sh（热态连聊：1s 轮询，210s 单次封顶 < 300s）
+         · 一旦唤醒进入对话，后续追问 ~5–15 秒秒回（最长持续 25 分钟）
 ```
 
-| 环节 | 普通轮询 / 未调优 | 本项目小豆适配版 |
+| 方案 / 环节 | 模式 A：小豆本体回复（默认） | 模式 B：`XIAODOU_RECEIVER_MODE=llm`（可选） |
 | --- | --- | --- |
-| 首次接入操作 | 手动配路径、前台 `login`/`bind` 易超时卡死 | **一句话发给小豆 → 扫一次码 + 发条微信 → 自动上线** |
-| 消息落盘 & 亮起“正在输入” | 等 25s 合并或等下一轮 Cron | **`< 1` 秒**（`daemon.py --queue-only` 实时落盘 + 立刻 `typing start`） |
-| 白天冷启动首条消息回复 | 平均 40–70 秒 | **约 10–15 秒**（07:00–01:00 每分钟 Cron + 45s 微守候 + 一步认领与上下文加载） |
-| 连续聊天第 2、3、4 条 | 每条冷启动或 5s 轮询延迟 | **约 5–15 秒**（1s 极速热态守候 + 180s 空闲窗口 + 210s 硬封顶防 300s 超时） |
-| 夜间与容器重建自愈 | 进程挂掉后失联 | **每小时 0 消耗 Monitor 巡检 + 自动拉起** |
-| 微信与小豆主聊天记忆 | 互相孤立 | **`chatlog.md` + `memory-events.jsonl` + `shared-context.md` 双向互通** |
+| **谁来思考回复** | **小豆本体**（可用小豆自带工具/联网/连接器/记忆） | 任意 OpenAI 兼容 API（火山方舟豆包 / DeepSeek 等） |
+| **冷启动首条等待** | 仅 1h Monitor 时最长 60 分钟；配合 4 条错峰 Cron 时 **约 15 分钟内** | **随时 3–8 秒直接秒回**（`LLM_MERGE_WINDOW=3`） |
+| **聊起来后的追问** | **约 5–15 秒秒回**（`xiaodou-warm-wait.sh` 1s 热态守候，最长 25 分钟） | **约 3–8 秒秒回** |
+| **闲置额外消耗** | Monitor 闲置 `decision=silent` **0 消耗** | 0 小豆额度消耗，仅按实际消息调外部 API |
+| **对话记录与保活** | 写入 `chatlog.md` + `memory-events.jsonl`，1h Monitor 保活 | 同样自动写入 `chatlog.md`，1h Monitor 保活 |
 
 ---
 
@@ -85,17 +82,17 @@
 - **连发消息合并**：发送前调 `xiaodou_queue.py recheck`，思考期间新到的消息自动合并，一条综合回复（或自然 2–3 短气泡）应对整批连发。
 - **多模态与主动推送**：支持收发图片、文件、视频（AES-128-ECB 加密 CDN + 断点续传）、收语音自动转写、主动推送文本与媒体。
 - **告警闭环**：Token 过期首次报 + 每小时复报、轮询连续失败满 10 分钟告警、恢复正常主动报平安、`TOKEN_STALE` 临时抖动不误报。
-- **向后兼容**：保留 `daemon.py --echo`、`daemon.py --llm`（任意 OpenAI 兼容 API）与原 `examples/muse-hook/`。
+- **多模式自由切换**：默认由小豆本体回复，也支持在 `.env.xiaodou` 中设 `XIAODOU_RECEIVER_MODE=llm` 一键切换任意 OpenAI 兼容 API（3–8 秒即时回复且对话照样写进 `chatlog.md`），同时保留 `daemon.py --echo` 与原 `examples/muse-hook/`。
 
 ---
 
-## 小豆定时任务配置速查
+## 小豆定时任务配置速查（已严格适配 `minExecInterval=3600s` + UTC 时区）
 
 | 任务类型 | 频率 / 参数 | 执行内容 | 作用 |
 | --- | --- | --- | --- |
-| **白天高频 Cron** | `* 0,7-23 * * *`（07:00–00:59 每 1 分钟） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh` + 热态守候 `xiaodou-warm-wait.sh` | 10–15s 级快速回复 + 白天收信自动保活 |
-| **全天保活 Monitor** | `poll_interval_secs=3600`（每 1 小时），`script_timeout_secs=60` | `bash <REPO>/examples/xiaodou/xiaodou-monitor.sh`（严格只读） | 0 空转消耗巡检收信进程、登录态与积压 |
-| **月度运维 Cron**（可选） | `0 4 1 * *`（每月 1 日 04:00） | `rotate-chatlog` + `prune-media` | 归档往月聊天记录并清理过期媒体 |
+| **全天保活 + 唤醒 Monitor（必配）** | `poll_interval_secs=3600`（每 1 小时），`script_timeout_secs=60` | `bash <REPO>/examples/xiaodou/xiaodou-monitor.sh`（严格只读） | 0 消耗巡检；有未读消息、收信掉线或 Token 过期立即唤醒 |
+| **白天错峰 Cron（可选，最多 4 条）** | `0/15/30/45 0-17,23 * * *`（UTC，对应北京 `07:00–01:00`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait` + 热态守候 `xiaodou-warm-wait.sh` | 每条间隔均 ≥ 1 小时合规，白天冷启动缩短至 ~15 分钟内 |
+| **月度运维 Cron（可选）** | `0 4 1 * *`（每月 1 日 04:00） | `rotate-chatlog` + `prune-media` | 归档往月聊天记录并清理过期媒体 |
 
 ---
 
@@ -113,9 +110,9 @@ bash examples/xiaodou/xiaodou-receiver.sh status      # 查看运行状态与心
 bash examples/xiaodou/xiaodou-receiver.sh restart     # 重启收信进程
 bash examples/xiaodou/xiaodou-receiver.sh stop        # 停止收信进程
 
-# 队列与巡检（Cron / Monitor 入口）
-bash examples/xiaodou/xiaodou-check.sh                # 完整检查（ensure + 45s 微守候 + 自动认领）
-bash examples/xiaodou/xiaodou-check.sh --no-wait      # 0 秒快检（不微守候）
+# 队列与巡检（Monitor / Cron 入口）
+bash examples/xiaodou/xiaodou-check.sh --no-wait      # 立即快检并原子认领（推荐）
+bash examples/xiaodou/xiaodou-check.sh                # 带 45s 微守候的检查
 bash examples/xiaodou/xiaodou-monitor.sh              # 1 小时 Monitor 只读巡检（decision=silent|wake）
 bash examples/xiaodou/xiaodou-warm-wait.sh            # 热态守候（NEW_MESSAGES / IDLE_TIMEOUT / TOTAL_CAP）
 

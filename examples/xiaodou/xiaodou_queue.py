@@ -746,11 +746,27 @@ def evaluate_monitor_check(state_dir, ddir, offline=False, now=None,
     # Queue inspection (read-only: quarantine=False)
     pending_path = os.path.join(state_dir, PENDING_NAME)
     proc_path = os.path.join(state_dir, PROCESSING_NAME)
+    is_warm = warm_alive(state_dir, now=now)
+    details["warm_active"] = is_warm
+
+    proc_active = False
+    if os.path.exists(proc_path):
+        try:
+            proc_age = max(0, now - int(os.stat(proc_path).st_ctime))
+        except OSError:
+            proc_age = 0
+        details["processing_age_secs"] = proc_age
+        if proc_age > PROCESSING_STALE_SECS:
+            reasons.append("processing_stuck")
+        else:
+            proc_active = True
+    details["processing_active"] = proc_active
+
     pending_msgs, pending_corrupt = _read_queue_strict(
         pending_path, quarantine=False
     )
     pending_stale_secs = int(
-        os.environ.get("ILINK_MONITOR_PENDING_STALE_SECS", "900")
+        os.environ.get("ILINK_MONITOR_PENDING_STALE_SECS", "0")
     )
     details["pending_count"] = len(pending_msgs)
     details["pending_corrupt"] = pending_corrupt
@@ -762,17 +778,10 @@ def evaluate_monitor_check(state_dir, ddir, offline=False, now=None,
         except OSError:
             p_age = 0
         details["pending_age_secs"] = p_age
-        if p_age >= pending_stale_secs:
+        if p_age >= 900:
             reasons.append("pending_backlog")
-
-    if os.path.exists(proc_path):
-        try:
-            proc_age = max(0, now - int(os.stat(proc_path).st_ctime))
-        except OSError:
-            proc_age = 0
-        details["processing_age_secs"] = proc_age
-        if proc_age > PROCESSING_STALE_SECS:
-            reasons.append("processing_stuck")
+        elif p_age >= pending_stale_secs and not is_warm and not proc_active:
+            reasons.append("pending_messages")
 
     # Alert state inspection
     st = _load_alert_state(ddir)

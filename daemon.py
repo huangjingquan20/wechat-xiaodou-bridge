@@ -280,7 +280,7 @@ def commit_batch(commit):
     return True
 
 
-def collect_burst(first_msgs, first_commits):
+def collect_burst(first_msgs, first_commits, merge_window=None):
     """Keep polling until MERGE_WINDOW elapses with no new messages.
 
     MERGE_WINDOW is an idle window, not a total budget: each poll that
@@ -301,6 +301,7 @@ def collect_burst(first_msgs, first_commits):
     dropped on a missing key); duplicate commit blocks are harmless
     (commit is idempotent) and kept in order.
     """
+    window = MERGE_WINDOW if merge_window is None else float(merge_window)
     seen_ids = set()
 
     def _fresh(batch):
@@ -323,7 +324,7 @@ def collect_burst(first_msgs, first_commits):
 
     msgs = _fresh(first_msgs)
     commits = list(first_commits)
-    deadline = time.time() + MERGE_WINDOW
+    deadline = time.time() + window
     while time.time() < deadline:
         status, more, commit = poll_once()
         if status == "ok" and more:
@@ -335,7 +336,7 @@ def collect_burst(first_msgs, first_commits):
             # replay-only poll (all duplicates) must not push the
             # deadline out forever under a replaying server.
             if fresh:
-                deadline = time.time() + MERGE_WINDOW  # burst still going
+                deadline = time.time() + window  # burst still going
         elif status == "ok":
             if commit:
                 commits.append(commit)
@@ -356,6 +357,30 @@ def _typing(user, word):
         pass
 
 
+def _append_chatlog_exchange(ddir, user_text, bot_text):
+    """Append one user/bot exchange to data/chatlog.md in ilink.py format."""
+    if not (user_text or bot_text):
+        return
+    os.makedirs(ddir, exist_ok=True)
+    chatlog_path = os.path.join(ddir, "chatlog.md")
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    lines = []
+    if user_text:
+        clean_u = " ".join(str(user_text).splitlines()).strip()
+        if clean_u:
+            lines.append(f"[{stamp}] 用户：{clean_u}\n")
+    if bot_text:
+        clean_b = " ".join(str(bot_text).splitlines()).strip()
+        if clean_b:
+            lines.append(f"[{stamp}] 我：{clean_b}\n")
+    if lines:
+        try:
+            with open(chatlog_path, "a", encoding="utf-8") as f:
+                f.writelines(lines)
+        except OSError as e:
+            print(f"[chatlog] append failed: {e}", flush=True)
+
+
 def handle_burst(msgs, echo=False, llm=False):
     """One user turn. Replace this with your own agent/LLM call."""
     by_user = {}
@@ -363,14 +388,15 @@ def handle_burst(msgs, echo=False, llm=False):
         by_user.setdefault(m["from_user_id"], []).append(m)
     for user, items in by_user.items():
         texts = [i.get("text") or f"[{i.get('kind')}]" for i in items]
+        user_joined = " ".join(texts)
         print(f"[{time.strftime('%H:%M:%S')}] {user}: " + " / ".join(texts), flush=True)
         if not (echo or llm):
             continue
         ctx = items[-1]["context_token"]  # always reply with the latest ctx
         if llm:
-            reply = llm_reply(user, " ".join(texts))
+            reply = llm_reply(user, user_joined)
         else:
-            reply = "收到：" + " ".join(texts)
+            reply = "收到：" + user_joined
         _typing(user, "start")  # show "typing..." while the reply goes out
         try:
             # The reply is keyed by this user's first message of the
@@ -394,6 +420,9 @@ def handle_burst(msgs, echo=False, llm=False):
                     f"send to {user} exited {r.returncode}: {detail}")
         finally:
             _typing(user, "stop")
+        if llm and os.environ.get("ILINK_WRITE_CHATLOG", "1") != "0":
+            ddir = os.environ.get("ILINK_DATA_DIR") or DATA_DIR
+            _append_chatlog_exchange(ddir, user_joined, reply)
 
 
 # ---------------------------------------------------------------------------
@@ -1021,70 +1050,98 @@ def main():
     if queue_only:
         run_queue_only()
         return
+    state_dir = hook_state_dir()
+    pid_path = os.path.join(state_dir, RECEIVER_PID_NAME)
+    if llm:
+        os.makedirs(state_dir, exist_ok=True)
+        try:
+            with open(pid_path, "w", encoding="utf-8") as f:
+                f.write(f"{os.getpid()}\n")
+        except OSError:
+            pass
+        _touch_receiver_heartbeat(state_dir)
     backoff = 1
     handle_failures = 0
     noticed_expired = False
     print("long-poll daemon started (Ctrl+C to stop)", flush=True)
-    while True:
-        try:
-            status, msgs, commit = poll_once()
-        except Exception:
-            # poll_once itself can raise (e.g. the subprocess times out
-            # after 180s). That used to kill the whole daemon; now it is
-            # just a failed round — log, back off, keep looping. The
-            # cursor has not advanced, so nothing is lost.
-            print("POLL_EXCEPTION: poll_once raised; sleeping and continuing",
-                  flush=True)
-            traceback.print_exc()
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30)
-            continue
-        if status == "expired":
-            if not noticed_expired:
-                print("TOKEN EXPIRED: run `ilink.py qrcode` + `login` again.", flush=True)
-                noticed_expired = True
-            time.sleep(60)
-            continue
-        if status == "error":
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30)
-            continue
-        backoff = 1
-        commits = [commit] if commit else []
-        if msgs:
-            # Handle first, commit after. A handler (or burst-collect)
-            # exception must not kill the daemon and must not commit:
-            # the un-advanced cursor makes the server re-deliver the
-            # whole burst next round (at-least-once; duplicates are
-            # possible — the documented demo-driver trade-off).
+    try:
+        while True:
+            if llm:
+                _touch_receiver_heartbeat(state_dir)
             try:
-                burst, commits = collect_burst(msgs, commits)
-                handle_burst(burst, echo=echo, llm=llm)
-                handle_failures = 0
+                status, msgs, commit = poll_once()
             except Exception:
-                handle_failures += 1
-                delay = min(2 ** handle_failures, 60)
-                print("HANDLE_FAILED: burst handling raised; skipping "
-                      "commit, batch will be re-fetched next round",
+                # poll_once itself can raise (e.g. the subprocess times out
+                # after 180s). That used to kill the whole daemon; now it is
+                # just a failed round — log, back off, keep looping. The
+                # cursor has not advanced, so nothing is lost.
+                print("POLL_EXCEPTION: poll_once raised; sleeping and continuing",
                       flush=True)
                 traceback.print_exc()
-                if handle_failures == 5:
-                    # A permanently failing handler ("poison batch")
-                    # used to spin every ~35s and flood the log
-                    # forever; surface it once, then keep backing
-                    # off. The batch is NEVER auto-committed: losing
-                    # it would violate at-least-once delivery.
-                    print("HANDLE_FAILING: 5 consecutive handle "
-                          "failures; backing off", flush=True)
-                time.sleep(delay)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
                 continue
-        # Commits are cursor-ordered: stop at the first failure, or a
-        # later commit would jump the cursor past an uncommitted batch.
-        # A failure is already logged as COMMIT_FAILED by commit_batch;
-        # the un-advanced cursor re-delivers the rest next round.
-        for c in commits:
-            if not commit_batch(c):
-                break
+            if status == "expired":
+                if not noticed_expired:
+                    print("TOKEN EXPIRED: run `ilink.py qrcode` + `login` again.", flush=True)
+                    noticed_expired = True
+                time.sleep(60)
+                continue
+            if status == "error":
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+                continue
+            backoff = 1
+            commits = [commit] if commit else []
+            if msgs:
+                # Handle first, commit after. A handler (or burst-collect)
+                # exception must not kill the daemon and must not commit:
+                # the un-advanced cursor makes the server re-deliver the
+                # whole burst next round (at-least-once; duplicates are
+                # possible — the documented demo-driver trade-off).
+                try:
+                    if llm and os.environ.get("LLM_MERGE_WINDOW"):
+                        burst, commits = collect_burst(
+                            msgs, commits,
+                            merge_window=float(os.environ["LLM_MERGE_WINDOW"]),
+                        )
+                    else:
+                        burst, commits = collect_burst(msgs, commits)
+                    handle_burst(burst, echo=echo, llm=llm)
+                    handle_failures = 0
+                except Exception:
+                    handle_failures += 1
+                    delay = min(2 ** handle_failures, 60)
+                    print("HANDLE_FAILED: burst handling raised; skipping "
+                          "commit, batch will be re-fetched next round",
+                          flush=True)
+                    traceback.print_exc()
+                    if handle_failures == 5:
+                        # A permanently failing handler ("poison batch")
+                        # used to spin every ~35s and flood the log
+                        # forever; surface it once, then keep backing
+                        # off. The batch is NEVER auto-committed: losing
+                        # it would violate at-least-once delivery.
+                        print("HANDLE_FAILING: 5 consecutive handle "
+                              "failures; backing off", flush=True)
+                    time.sleep(delay)
+                    continue
+            # Commits are cursor-ordered: stop at the first failure, or a
+            # later commit would jump the cursor past an uncommitted batch.
+            # A failure is already logged as COMMIT_FAILED by commit_batch;
+            # the un-advanced cursor re-delivers the rest next round.
+            for c in commits:
+                if not commit_batch(c):
+                    break
+    finally:
+        if llm:
+            try:
+                if os.path.exists(pid_path):
+                    with open(pid_path, "r", encoding="utf-8") as f:
+                        if f.read().strip() == str(os.getpid()):
+                            os.remove(pid_path)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

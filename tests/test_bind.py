@@ -9,12 +9,12 @@ Run from the repo root:
 Pinned behavior (2026-10-23): binding is a dedicated, bounded setup
 window — NOT a permanent first-come mode in poll. Inside one window
 (default 600s) the first sender becomes the owner, is written to
-owner.json BEFORE the welcome goes out, and receives the welcome as
-three separate bubbles. The binding batch is only committed after the
-welcome completes; progress is persisted per bubble so a crash resumes
-instead of re-binding. A lapsed window exits 3 (BIND_TIMEOUT) so the
-deploying agent can remind the human and open a fresh window. Normal
-polling stays deny-by-default throughout.
+owner.json BEFORE the welcome goes out, and receives the welcome texts
+followed by the lossless greeting images. The binding batch is only
+committed after the welcome completes; progress is persisted per bubble
+so a crash resumes instead of re-binding. A lapsed window exits 3
+(BIND_TIMEOUT) so the deploying agent can remind the human and open a
+fresh window. Normal polling stays deny-by-default throughout.
 """
 import contextlib
 import io
@@ -59,8 +59,12 @@ class FakeAPI:
         if "sendmessage" in path:
             idx = len(self.sent)
             msg = body["msg"]
-            text = msg["item_list"][0]["text_item"]["text"]
-            self.sent.append((msg["to_user_id"], msg.get("context_token"), text))
+            item = msg["item_list"][0]
+            if item.get("type") == 2:
+                payload = ("image", item["image_item"]["media"]["encrypt_query_param"])
+            else:
+                payload = ("text", item["text_item"]["text"])
+            self.sent.append((msg["to_user_id"], msg.get("context_token"), payload))
             if self.send_fail_at is not None and idx == self.send_fail_at:
                 return {"code": 9, "errmsg": "boom"}
             return {"code": 0, "message_id": 1000 + idx}
@@ -96,14 +100,33 @@ class BindTest(unittest.TestCase):
         with open(ilink.SESSION_FILE, "w") as f:
             json.dump({"bot_token": "tok", "cursor": "BUF-1"}, f)
         self.api = FakeAPI()
+        self.uploads = []
         self._orig_api = ilink.api
+        self._orig_upload_media = ilink._upload_media
         ilink.api = self.api
+
+        def fake_upload_media(to_user_id, data_bytes, media_type, token):
+            idx = len(self.uploads)
+            self.uploads.append((to_user_id, data_bytes, media_type, token))
+            return {
+                "media": {
+                    "encrypt_query_param": f"enc-{idx}",
+                    "aes_key": "YWVz",
+                    "encrypt_type": 1,
+                },
+                "md5": "deadbeef",
+                "rawsize": len(data_bytes),
+                "cipher_size": len(data_bytes),
+            }
+
+        ilink._upload_media = fake_upload_media
         self.addCleanup(self._restore)
 
     def _restore(self):
         ilink.api = self._orig_api
+        ilink._upload_media = self._orig_upload_media
 
-    def test_first_sender_binds_and_gets_three_welcomes(self):
+    def test_first_sender_binds_and_gets_welcome_texts_and_lossless_images(self):
         self.api.payloads = [{
             "msgs": [make_msg(11, "owner-1", "ctx-A"), make_msg(12, "owner-1", "ctx-B")],
             "get_updates_buf": "BUF-2",
@@ -115,11 +138,24 @@ class BindTest(unittest.TestCase):
         owner = read_json("owner.json")
         self.assertEqual(owner["owner_id"], "owner-1")
         self.assertEqual(owner["owner_ids"], ["owner-1"])
-        # Exactly three bubbles, in order, to the winner, latest ctx.
-        self.assertEqual([t for _, _, t in self.api.sent],
-                         list(ilink.WELCOME_MESSAGES))
+        # 2 text bubbles + 3 lossless image bubbles, in exact order, latest ctx.
+        expected_texts = [("text", t) for t in ilink.WELCOME_MESSAGES]
+        expected_images = [("image", f"enc-{i}") for i in range(len(ilink.WELCOME_IMAGES))]
+        self.assertEqual(len(ilink.WELCOME_MESSAGES), 2)
+        self.assertEqual(len(ilink.WELCOME_IMAGES), 3)
+        self.assertEqual([p for _, _, p in self.api.sent],
+                         expected_texts + expected_images)
+        # Raw bytes uploaded verbatim without compression or re-encoding.
+        self.assertEqual(len(self.uploads), 3)
+        for (to_id, data_bytes, mtype, _), path in zip(self.uploads, ilink.WELCOME_IMAGES):
+            self.assertEqual(to_id, "owner-1")
+            self.assertEqual(mtype, 2)
+            with open(path, "rb") as f:
+                self.assertEqual(data_bytes, f.read())
         self.assertTrue(all(to == "owner-1" for to, _, _ in self.api.sent))
         self.assertTrue(all(ctx == "ctx-B" for _, ctx, _ in self.api.sent))
+        # No subscribe prompt marker created.
+        self.assertEqual(read_json("subscribe_ask.json"), {})
         # Contacts cached for later proactive pushes.
         self.assertEqual(read_json("contacts.json")["owner-1"]["context_token"],
                          "ctx-B")
@@ -176,18 +212,41 @@ class BindTest(unittest.TestCase):
         with open(ilink.SESSION_FILE) as f:
             self.assertEqual(json.load(f)["cursor"], "BUF-1")
         self.assertEqual(ilink.load_seen(), [])
-        # Re-running bind resumes the welcome where it stopped: only
-        # bubbles 2 and 3 go out, then the batch commits.
+        # Re-running bind resumes the welcome where it stopped: remaining
+        # text bubbles and all 3 images go out, then the batch commits.
         self.api.send_fail_at = None
         sent_before = len(self.api.sent)
         code, out = run_bind()
         self.assertEqual(code, 0)
         self.assertIn("BIND_OK:owner-1", out)
-        self.assertEqual([t for _, _, t in self.api.sent[sent_before:]],
-                         list(ilink.WELCOME_MESSAGES[1:]))
+        expected_rest = [("text", t) for t in ilink.WELCOME_MESSAGES[1:]] + [
+            ("image", f"enc-{i}") for i in range(len(ilink.WELCOME_IMAGES))
+        ]
+        self.assertEqual([p for _, _, p in self.api.sent[sent_before:]],
+                         expected_rest)
         with open(ilink.SESSION_FILE) as f:
             self.assertEqual(json.load(f)["cursor"], "BUF-2")
         self.assertEqual(ilink.load_seen(), ["7"])
+        self.assertEqual(read_json("bind_state.json"), {})
+
+    def test_welcome_image_failure_resumes_without_resending_earlier_bubbles(self):
+        self.api.payloads = [{
+            "msgs": [make_msg(8, "owner-1")],
+            "get_updates_buf": "BUF-3",
+        }]
+        self.api.send_fail_at = 3  # 4th segment (2nd welcome image) fails
+        code, out = run_bind()
+        self.assertEqual(code, 1)
+        self.assertIn("BIND_WELCOME_FAILED:4", out)
+        self.assertEqual(read_json("bind_state.json")["welcome_sent"], 3)
+        self.api.send_fail_at = None
+        sent_before = len(self.api.sent)
+        code, out = run_bind()
+        self.assertEqual(code, 0)
+        self.assertIn("BIND_OK:owner-1", out)
+        # Only the 2nd and 3rd images remain.
+        self.assertEqual(len(self.api.sent) - sent_before, 2)
+        self.assertEqual(ilink.load_seen(), ["8"])
         self.assertEqual(read_json("bind_state.json"), {})
 
 

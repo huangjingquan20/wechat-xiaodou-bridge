@@ -666,7 +666,7 @@ class XiaodouShellScriptsTest(unittest.TestCase):
                        "heartbeat": now - 3600, "until": now - 100}, f)
         env = dict(self.env, ILINK_WARM_IDLE="10", ILINK_WARM_CALL_CAP="10")
         r = subprocess.run(
-            ["bash", os.path.join(XIAODOU_DIR, "xiaodou-warm-wait.sh")],
+            ["bash", os.path.join(XIAODOU_DIR, "xiaodou-warm-wait.sh"), "--continue"],
             env=env, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(r.stdout.strip(), "TOTAL_CAP")
@@ -689,7 +689,7 @@ class XiaodouShellScriptsTest(unittest.TestCase):
             env=self.env, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "3000 200 3000 1 1 1")
+        self.assertEqual(r.stdout.strip(), "3000 200 6000 1 1 1")
 
     def test_receiver_sh_ensure_monitor_and_stop_end_to_end(self):
         # Provide a fast fake ilink.py so daemon.py --queue-only loops cleanly offline.

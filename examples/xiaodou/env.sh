@@ -27,7 +27,7 @@ fi
 export ILINK_DATA_DIR="${ILINK_DATA_DIR:-$ILINK_REPO_DIR/data}"
 export ILINK_HOOK_STATE_DIR="${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$ILINK_REPO_DIR/state}}"
 export ILINK_CLIENT="${ILINK_CLIENT:-$ILINK_REPO_DIR/ilink.py}"
-export ILINK_BRIDGE_NAME="${ILINK_BRIDGE_NAME:-小豆微信桥接}"
+export ILINK_BRIDGE_NAME="${ILINK_BRIDGE_NAME:-wechat-xiaodou-bridge}"
 
 # Relay foreground wait window (seconds) for `xiaodou-check.sh` inside staggered
 # 1-hour Cron turns (240s safely stays below Xiaodou's 300s Bash tool timeout).
@@ -38,11 +38,14 @@ export ILINK_CRON_WAIT_SECS="${ILINK_CRON_WAIT_SECS:-240}"
 #   ILINK_WARM_IDLE=3000     -> 50-minute idle follow-up window per reply
 #   ILINK_WARM_CALL_CAP=200  -> each Bash call caps at 200s (< 300s) and prints
 #                               CONTINUE_WAIT so `--continue` chains smoothly
-#   ILINK_WARM_TOTAL=3000    -> 50-minute total continuous warm session cap
+#   ILINK_WARM_TOTAL=6000    -> worker ceiling, separate from idle timeout
 #                               (15 x 200s segments verified safe in live probe)
 export ILINK_WARM_IDLE="${ILINK_WARM_IDLE:-3000}"
 export ILINK_WARM_CALL_CAP="${ILINK_WARM_CALL_CAP:-200}"
-export ILINK_WARM_TOTAL="${ILINK_WARM_TOTAL:-3000}"
+export ILINK_WARM_TOTAL="${ILINK_WARM_TOTAL:-6000}"
+export ILINK_WARM_RELAY_AFTER="${ILINK_WARM_RELAY_AFTER:-1800}"
+export ILINK_WARM_ADAPTIVE="${ILINK_WARM_ADAPTIVE:-0}"
+export ILINK_WARM_FIRST_IDLE="${ILINK_WARM_FIRST_IDLE:-900}"
 export ILINK_WARM_POLL="${ILINK_WARM_POLL:-1}"
 
 # Receiver mode:

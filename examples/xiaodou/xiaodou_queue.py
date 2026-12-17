@@ -14,6 +14,7 @@ import argparse
 import contextlib
 from datetime import datetime, timedelta, timezone
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -183,6 +184,7 @@ def _merge_msgs(existing, incoming):
             out.append(m)
             continue
         try:
+            mid = (m.get("from_user_id"), mid)
             if mid in seen:
                 continue
             seen.add(mid)
@@ -425,7 +427,38 @@ def load_cold_context(state_dir, ddir, chatlog_lines=30,
     }
 
 
-def claim_pending(state_dir, ddir, now=None):
+def _sender_dirs(state_dir, ddir, uid):
+    """Keep the bound owner's existing files. Isolate additional accounts."""
+    try:
+        with open(os.path.join(ddir, "owner.json"), encoding="utf-8") as f:
+            owners = json.load(f)
+        primary = owners.get("owner_id") or (owners.get("owner_ids") or [""])[0]
+    except FileNotFoundError:
+        return state_dir, ddir  # standalone fixtures without an owner file
+    except (OSError, ValueError, AttributeError, TypeError):
+        primary = None
+    if not uid or uid == primary:
+        return state_dir, ddir
+    key = hashlib.sha256(uid.encode()).hexdigest()
+    return tuple(os.path.join(base, "senders", key) for base in (state_dir, ddir))
+
+
+def _partition(msgs, uid):
+    selected, rest = [], []
+    for msg in msgs:
+        (selected if msg.get("from_user_id") == uid else rest).append(msg)
+    return selected, rest
+
+
+def _save_remaining(path, rest):
+    if rest:
+        _atomic_json_write(path, {"msgs": rest})
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+
+
+def claim_pending(state_dir, ddir, now=None, cold=False, session=None):
     """Atomically move pending -> processing under queue lock and touch lease."""
     if now is None:
         now = int(time.time())
@@ -439,17 +472,34 @@ def claim_pending(state_dir, ddir, now=None):
         msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
         if not msgs:
             return {"claimed": False, "reason": "empty"}
+        relay = False
+        if session:
+            import xiaodou_warm as warm
+            marker = warm.read(os.path.join(state_dir, WARM_NAME))
+            if marker.get("session") != session:
+                return {"claimed": False, "reason": "session_changed"}
+            if marker.get("sender") and marker["sender"] != msgs[0].get("from_user_id"):
+                return {"claimed": False, "reason": "other_sender"}
+            relay = not marker.get("sender")
+        if cold:
+            if warm_alive(state_dir, now):
+                return {"claimed": False, "reason": "warm_worker_active"}
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(state_dir, WARM_NAME))
+        msgs, rest = _partition(msgs, msgs[0].get("from_user_id"))
         processing = {"msgs": msgs}
         if latency:
             processing["timing"] = {"claimed": latency.now_ms()}
         _atomic_json_write(proc_path, processing)
         _touch_file(proc_path)
-        try:
-            os.remove(pending_path)
-        except FileNotFoundError:
-            pass
+        _save_remaining(pending_path, rest)
 
     batch = _summarize_batch(msgs)
+    if relay:
+        mem_dir, chat_dir = _sender_dirs(state_dir, ddir, batch["from_user_id"])
+        if xm and xm.is_memory_enabled():
+            xm.reset_warm_session(mem_dir)
+        batch["context"] = load_cold_context(mem_dir, chat_dir, query=_batch_query(msgs))
     batch["claimed"] = True
     stuck_alerts = [
         a for a in _collect_due_alerts(ddir, has_pending=True, now=now, consume=True)
@@ -472,13 +522,15 @@ def recheck_and_merge(state_dir, ddir):
         proc_msgs, _ = _read_queue_strict(
             proc_path, ddir=ddir, label="PROCESSING_CORRUPT", timing=timing
         )
+        if not proc_msgs:
+            return {"has_new": False, "new_count": 0, "reason": "not_claimed"}
+        new_msgs, rest = _partition(new_msgs, proc_msgs[0].get("from_user_id"))
+        if not new_msgs:
+            return {"has_new": False, "new_count": 0, "reason": "other_sender"}
         merged = _merge_msgs(proc_msgs, new_msgs)
         _atomic_json_write(proc_path, {"msgs": merged, "timing": timing})
         _touch_file(proc_path)
-        try:
-            os.remove(pending_path)
-        except FileNotFoundError:
-            pass
+        _save_remaining(pending_path, rest)
     summary = _summarize_batch(merged)
     summary["has_new"] = True
     summary["new_count"] = len(new_msgs)
@@ -503,17 +555,17 @@ def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
     removed = False
     pending_empty = True
     proc_ref = ref
+    sender = ""
+    queue_dir = state_dir
     with queue_lock(state_dir):
         if os.path.exists(proc_path):
+            p_in, _ = _read_queue_strict(proc_path, ddir=ddir, quarantine=False)
+            if p_in:
+                sender = p_in[0].get("from_user_id") or ""
             if not proc_ref:
-                p_in, _ = _read_queue_strict(proc_path, ddir=ddir, quarantine=False)
                 if p_in and isinstance(p_in[0], dict) and p_in[0].get("message_id") is not None:
                     proc_ref = str(p_in[0]["message_id"])
-            try:
-                os.remove(proc_path)
-                removed = True
-            except FileNotFoundError:
-                pass
+            removed = True
         p_msgs, _ = _read_queue_strict(pending_path, ddir=ddir, quarantine=False)
         pending_empty = len(p_msgs) == 0
 
@@ -524,6 +576,7 @@ def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
             st["stuck_last"] = 0
             _save_alert_state(ddir, st)
 
+    state_dir, ddir = _sender_dirs(state_dir, ddir, sender)
     chatlog_written = 0
     if write_chatlog and (user_text or bot_text):
         os.makedirs(ddir, exist_ok=True)
@@ -604,14 +657,30 @@ def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
             if not compacted:
                 comp_res = xm.compact_context(state_dir, ddir, user_id=user_id, force=True)
                 compacted = bool(comp_res.get("compacted"))
-            try:
-                os.remove(os.path.join(state_dir, WARM_NAME))
-            except FileNotFoundError:
-                pass
             xm.reset_warm_session(state_dir)
+
+    session = None
+    with queue_lock(queue_dir):
+        if removed:
+            os.remove(proc_path)
+        pending, _ = _read_queue_strict(pending_path, quarantine=False)
+        pending_empty = not pending
+        if sender and pending and pending[0].get("from_user_id") not in (None, sender):
+            warm_handoff, warm_handoff_reason = True, "sender_changed"
+        if warm_handoff:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(queue_dir, WARM_NAME))
+        elif removed and sender:
+            try:
+                import xiaodou_warm as warm
+            except ImportError:
+                pass
+            else:
+                session = warm.renew(queue_dir, sender)
 
     out = {
         "ok": True,
+        "warm_session": session,
         "processing_removed": removed,
         "chatlog_lines_written": chatlog_written,
         "events_written": events_written,
@@ -665,7 +734,7 @@ def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
 
     if has_pending and not is_warm and not has_proc:
         if auto_claim:
-            batch = claim_pending(state_dir, ddir, now=cur_now)
+            batch = claim_pending(state_dir, ddir, now=cur_now, cold=True)
             if not batch.get("claimed"):
                 if non_stuck_alerts:
                     alerts = _collect_due_alerts(
@@ -685,10 +754,11 @@ def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
                 alerts.append(batch["stuck_alert"])
             context_start = time.perf_counter()
             query_text = _batch_query(batch.get("msgs") or [])
+            mem_dir, chat_dir = _sender_dirs(state_dir, ddir, batch["from_user_id"])
             if xm is not None and xm.is_memory_enabled():
-                xm.reset_warm_session(state_dir, now=cur_now)
+                xm.reset_warm_session(mem_dir, now=cur_now)
             ctx = load_cold_context(
-                state_dir, ddir,
+                mem_dir, chat_dir,
                 chatlog_lines=chatlog_lines,
                 shared_max_age_hours=shared_max_age_hours,
                 query=query_text,
@@ -733,6 +803,17 @@ def cmd_check(args):
     state_dir = get_state_dir()
     ddir = get_data_dir()
     wait_secs = max(0, int(args.wait))
+    if wait_secs and args.auto_claim:
+        try:
+            import xiaodou_warm as warm
+        except ImportError:
+            pass
+        else:
+            with queue_lock(state_dir):
+                session = warm.renew(state_dir, relay=True)
+            if session:
+                print(json.dumps({"action": "relay", "warm_session": session}))
+                return 0
 
     res = _check_once(
         state_dir, ddir,
@@ -960,9 +1041,17 @@ def cmd_send(args):
     env = dict(os.environ)
     env["ILINK_DATA_DIR"] = get_data_dir()
     env["ILINK_HOOK_STATE_DIR"] = get_state_dir()
+    active, _ = _read_queue_strict(os.path.join(get_state_dir(), PROCESSING_NAME), quarantine=False)
+    batch = _summarize_batch(active)
+    if (not active or any(m.get("from_user_id") != args.to for m in active)
+            or (batch["latest_context_token"] and args.ctx != batch["latest_context_token"])):
+        print("SEND_REJECTED: sender or context mismatch", file=sys.stderr)
+        return 2
+    scope, _ = _sender_dirs(get_state_dir(), get_data_dir(), args.to)
+    key = args.key if scope == get_state_dir() else os.path.basename(scope) + ":" + args.key
     cmd = [
         sys.executable, get_client_path(), "send",
-        args.to, args.ctx, "-", "--key", args.key,
+        args.to, args.ctx, "-", "--key", key,
     ]
     start = latency.now_ms() if latency else None
     r = None
@@ -1004,7 +1093,8 @@ def main(argv=None):
     p_check.add_argument("--chatlog-lines", type=int, default=30)
     p_check.add_argument("--shared-max-age-hours", type=float, default=6.0)
 
-    sub.add_parser("claim", help="Atomically claim pending -> processing")
+    claim = sub.add_parser("claim", help="Atomically claim pending -> processing")
+    claim.add_argument("--session")
     sub.add_parser("touch", help="Refresh processing lease timestamp")
     sub.add_parser("recheck", help="Merge newly arrived pending msgs into processing")
     p_latency = sub.add_parser("latency", help="Local first-reply timing percentiles in ms")
@@ -1078,7 +1168,7 @@ def main(argv=None):
     if args.cmd == "check":
         return cmd_check(args)
     if args.cmd == "claim":
-        print(json.dumps(claim_pending(state_dir, ddir), ensure_ascii=False))
+        print(json.dumps(claim_pending(state_dir, ddir, session=args.session), ensure_ascii=False))
         return 0
     if args.cmd == "touch":
         res = touch_processing(state_dir)
@@ -1149,6 +1239,9 @@ def main(argv=None):
         print(encoded)
         return 0
     if args.cmd == "memory":
+        active, _ = _read_queue_strict(os.path.join(state_dir, PROCESSING_NAME), quarantine=False)
+        if active:
+            state_dir, ddir = _sender_dirs(state_dir, ddir, active[0].get("from_user_id"))
         if xm is None:
             print(json.dumps({"ok": False, "error": "xiaodou_memory unavailable"}))
             return 1

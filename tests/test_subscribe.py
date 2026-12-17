@@ -86,10 +86,17 @@ class SubscribeTest(unittest.TestCase):
         self.assertEqual(data["owner_id"], "o1")
         self.assertAlmostEqual(data["asked_at"], int(time.time()), delta=5)
 
-    def test_welcome_includes_subscribe_question(self):
-        self.assertEqual(len(ilink.WELCOME_MESSAGES), 4)
-        self.assertIn("订阅", ilink.WELCOME_MESSAGES[3])
-        self.assertIn("取消订阅", ilink.WELCOME_MESSAGES[3])
+    def test_welcome_omits_subscribe_and_owner_jargon(self):
+        self.assertEqual(list(ilink.WELCOME_MESSAGES), [
+            "欢迎使用 wechat-xiaodou-bridge！",
+            "微信已经连上小豆了，以后直接在这里发消息给我就能开聊。",
+        ])
+        joined = "\n".join(ilink.WELCOME_MESSAGES)
+        self.assertNotIn("订阅", joined)
+        self.assertNotIn("Owner", joined)
+        self.assertEqual(len(ilink.WELCOME_IMAGES), 3)
+        for img_path in ilink.WELCOME_IMAGES:
+            self.assertTrue(os.path.isfile(img_path), img_path)
 
     def test_cli_dispatch(self):
         code, out = run_cmd(ilink.main, ["ilink.py", "subscribe", "o9"])

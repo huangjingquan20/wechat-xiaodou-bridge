@@ -65,5 +65,19 @@ def report(state_dir, limit=100, mode=None):
                           "mean": round(sum(values)/len(values), 2)}
     stages = [k for k in stats if k != "total"]
     slowest = max(stages, key=lambda k: stats[k]["mean"], default=None)
+    hints = {
+        "queue": "检查收信心跳、Cron 时区和热态接力间隔",
+        "merge": "检查连发合并窗口和前序用户处理耗时",
+        "context": "比较本地模型加载时间和上下文预算",
+        "model": "检查模型服务响应时间和网络",
+        "processing": "检查思考、工具调用和发前复查耗时",
+        "send": "检查微信发送接口和网络",
+    }
+    diagnosis = hints.get(slowest, "暂无成功样本")
+    if 0 < len(success) < 5:
+        diagnosis = "成功样本少于 5 条，仅供参考。" + diagnosis
+    if len(rows) > len(success):
+        diagnosis = "存在失败记录，请先检查发送或模型错误。" + diagnosis
     return {"samples": len(rows), "failed": len(rows)-len(success),
+            "diagnosis": diagnosis,
             "mode": mode or "all", "ms": stats, "slowest_by_mean": slowest}

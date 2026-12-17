@@ -43,7 +43,7 @@
 
 1. **收信零阻塞**：`daemon.py --queue-only` 收到消息 **< 1 秒**即写入 `state/ilink-pending.json` 并立刻点亮微信“正在输入...”，不做 25 秒阻塞合并（连发合并由小豆发前 `recheck` 完成）。
 2. **合法错峰接力（`ILINK_CRON_WAIT_SECS=240`）**：每条 1 小时 Cron 间隔严格为 `3600s` 完全合规；启动后 `xiaodou-check.sh` 持非阻塞 `ilink-cron-wait.lock` 前台轻守 `240s`（安全低于 `300s` Bash 上限），最多 12 条分 3 批渐进错峰（每 5 分钟一班）即可覆盖白天 ~80% 时段，消息落地 1 秒内认领，冷启动压进 **10–30 秒级**。
-3. **50 分钟分段热态守候（`ILINK_WARM_IDLE=3000` / `ILINK_WARM_CALL_CAP=200` / `ILINK_WARM_TOTAL=3000`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **50 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，最多连续 15 段正好覆盖 50 分钟（已在小豆云电脑实测 15 轮 45 分钟不中断）。
+3. **50 分钟分段热态守候（`ILINK_WARM_IDLE=3000` / `ILINK_WARM_CALL_CAP=200` / `ILINK_WARM_TOTAL=6000`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **50 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，目标空闲窗口 50 分钟。云电脑实测的是 15 轮 × 180 秒，未验证 50 分钟。
 4. **Monitor 有未读消息立刻唤醒（`ILINK_MONITOR_PENDING_STALE_SECS=0`）**：`xiaodou-monitor.sh` 严格按小豆 Monitor 协议输出单行 UTF-8 JSON（`{"decision":"silent"|"wake","reason":"...","payload":{...}}`，`<= 16 KiB`）；每当巡检发现 `ilink-pending.json` 非空（且当前没有活跃热态 Worker 或正在处理的批次），立刻返回 `decision="wake"` + `reason="pending_messages"`，夜间与保底时段不再等 15 分钟积压阈值。
 5. **可选 3–8 秒全天候模式（`XIAODOU_RECEIVER_MODE=llm`）**：在 `.env.xiaodou` 设置 `XIAODOU_RECEIVER_MODE=llm` 与 `LLM_API_KEY` 并执行 `xiaodou-receiver.sh restart`，即可全天秒回并自动把对话写进 `chatlog.md`，同时继续由 `xiaodou-monitor.sh` 每小时保活巡检。
 
@@ -128,6 +128,16 @@ python3 examples/xiaodou/xiaodou_queue.py latency --mode llm
 
 队列模式按约定的消息键或第一个气泡的 `-1` 键计时。跳过重复发送、主动推送和媒体发送。统计文件 `$ILINK_HOOK_STATE_DIR/reply-latency.json` 只记录时间、模式、成功状态和分段耗时。写入失败时放弃该样本。设置 `ILINK_LATENCY_ENABLED=0` 可停止保存统计。
 
+## 已部署实例升级和接力
+
+已有新版脚本时，运行 `bash examples/xiaodou/xiaodou-upgrade.sh`。旧版本首次升级可在仓库根目录运行 `git pull --ff-only && bash examples/xiaodou/xiaodou-upgrade.sh`。脚本只做快进更新和预检，仅当收信服务处于运行状态时重启。保留登录、绑定、路径和自定义配置。加 `--migrate-warm` 可将配置文件中明确写出的旧默认值 IDLE 600、TOTAL 1800 或 3000 更新成 3000 和 6000。若有意使用这些旧值，请省略迁移参数。
+
+旧实例还需同步 AGENTS.md 第 2.2、2.3 节的调度提示词。更新脚本不会修改云平台上的任务。UTC 小时段使用 `0-16,23`，上海时区使用 `0,7-23`。每轮 `complete` 返回新的 `warm_session`，守候、续接、认领都传 `--session <SID>`。空闲倒计时从回复完成时开始，达到上下文限制或切换账号时结束当前会话。单个工作进程另有 6000 秒上限，这只是保护值，平台可能更早中断。
+
+白天已有的接力 Cron 在当前工作进程运行满 1800 秒后，若没有待处理消息或处理中批次，可收到 `action=relay`。新工作进程继承剩余空闲时间和新会话编号，旧编号立即失效。新进程首次认领时加载上下文。夜间没有接力 Cron 时，若平台中断，后续消息由下一次巡检处理。
+
+同一批只处理同一个发信人。主账号沿用原路径，其他账号的队列模式记忆和日志分别存放在对应根目录的 `senders/<账号哈希>/` 下。旧日志无法自动区分历史发信人。记忆的 `confidence` 表示来源，`explicit` 为显式写入，`inferred` 为规则提取，`unknown` 为来源未标注。纠错请优先传 UPDATE 和 target_id，目标不存在时不会改写其他记忆。
+
 ## 常用配置（`.env.xiaodou`）
 
 在仓库根目录创建 `.env.xiaodou`（已被 `.gitignore` 忽略）即可覆盖默认参数：
@@ -153,7 +163,10 @@ ILINK_CRON_WAIT_SECS=240
 # 热态守候参数（50 分钟待机，每段 200s 安全低于 300s Bash 上限）
 ILINK_WARM_IDLE=3000
 ILINK_WARM_CALL_CAP=200
-ILINK_WARM_TOTAL=3000
+ILINK_WARM_TOTAL=6000
+ILINK_WARM_RELAY_AFTER=1800
+ILINK_WARM_ADAPTIVE=0  # 1 表示首次短等，收到追问后恢复完整空闲窗口
+ILINK_WARM_FIRST_IDLE=900
 ILINK_WARM_POLL=1
 
 # Mem0 风格上下文压缩与长期记忆调优

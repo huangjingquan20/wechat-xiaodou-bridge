@@ -157,7 +157,7 @@ _FACT_RULES = (
         0.80,
         re.compile(
             r"(?:我|平时|一般|比较|更)?(?:喜欢|习惯|偏好|爱吃|爱喝|不喜欢|"
-            r"讨厌|忌口|不吃|常用|prefer|favorite|allergic)|"
+            r"讨厌|忌口|不吃|常用|改喝|改吃|不再喝|prefer|favorite|allergic)|"
             r"(?:我|主人)都只(?:订|选|坐|用|买)|" + _COMMUTE,
             re.IGNORECASE,
         ),
@@ -492,6 +492,8 @@ def extract_candidate_facts(user_text, bot_text=""):
         sent = " ".join(seg.split()).strip()
         if len(sent) < 4 or sent.lower() in _GREETING_ONLY or contains_secret(sent):
             continue
+        if re.search(r"也许|可能|大概|说不定|不确定|没想好|还在考虑|暂时想", sent):
+            continue
         if (sent.endswith(("?", "？", "吗", "么", "呢"))
                 or re.search(r"还记得|是否|是不是|^(假如|如果|比如)", sent)):
             continue
@@ -641,6 +643,7 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
         imp = max(0.1, min(1.0, imp))
         item_ref = str(item.get("ref") or ref or "")
         item_src = str(item.get("source") or source or "wechat")
+        confidence = "inferred" if item.get("_extracted") or item_src == "llm_seed" else "explicit"
 
         if explicit_op == "DELETE":
             target = None
@@ -688,7 +691,12 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
         active = _active_for_user()
         if explicit_op == "UPDATE" and target_id:
             target = next((m for m in active if m.get("id") == target_id), None)
+            if target is None:
+                stats["noop"] += 1
+                stats["ops"].append({"op": "NOOP", "reason": "update_target_missing"})
+                continue
             if target is not None:
+                target["confidence"] = confidence
                 prev = target.get("content", "")
                 if prev == content:
                     target["updated_at"] = cur_now
@@ -786,7 +794,10 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
                 best_facet_ov = facet_ov
                 best_slot_ov = slot_ov
 
-        if best_mem is not None and (exact_dedupe or subsumed_by_old or (best_sim >= 0.72 and not enriches_old)):
+        if best_mem is not None and exact_dedupe and confidence == "explicit":
+            best_mem["confidence"] = confidence
+        if best_mem is not None and (exact_dedupe or (not update_cue and (
+                subsumed_by_old or (best_sim >= 0.72 and not enriches_old)))):
             best_mem["updated_at"] = cur_now
             best_mem["access_count"] = int(best_mem.get("access_count") or 1) + 1
             stats["noop"] += 1
@@ -815,6 +826,12 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
                 should_update = True
 
         if should_update and best_mem is not None:
+            if (confidence == "inferred" and best_mem.get("confidence") == "explicit"
+                    and not update_cue):
+                stats["noop"] += 1
+                stats["ops"].append({"op": "NOOP", "reason": "explicit_fact_protected"})
+                continue
+            best_mem["confidence"] = confidence
             prev = best_mem.get("content", "")
             best_mem["content"] = content
             best_mem["category"] = cat
@@ -861,6 +878,7 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
         store["next_id"] = next_id + 1
         rec = {
             "id": mem_id,
+            "confidence": confidence,
             "user_id": user_id,
             "content": content,
             "category": cat,
@@ -1135,6 +1153,7 @@ def _search_active(active, query, user_id, k, cur_now):
                 "updated_at": m.get("updated_at", 0),
                 "match_type": "hybrid",
                 "semantic_score": round(similarity, 4),
+                "confidence": m.get("confidence", "unknown"),
             })
     else:
         ranked = sorted(
@@ -1475,6 +1494,7 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
             "content": m["content"],
             "category": m["category"],
             "score": m["score"],
+            "confidence": m.get("confidence", "unknown"),
         }
         for m in mem_hits
     ]
@@ -1628,7 +1648,7 @@ def record_turn(state_dir, ddir, user_text="", bot_text="", events=None,
     # Explicit events are authoritative, especially UPDATE and DELETE.
     if not ops:
         for item in extract_candidate_facts(user_text, bot_text):
-            ops.append({**item, "ref": ref, "source": source})
+            ops.append({**item, "ref": ref, "source": source, "_extracted": True})
 
     with memory_lock(state_dir):
         store = _load_store_locked(state_dir, now=cur_now)

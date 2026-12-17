@@ -23,7 +23,7 @@
 接下来全程由小豆自动完成（遵循根目录 [`AGENTS.md`](AGENTS.md) 契约）：
 
 1. **自动拉取与初始化**：小豆自动把仓库克隆到持久化盘 `/home/user/wechat-xiaodou-bridge`，安装依赖并完成预检；
-2. **发二维码给你扫码**：小豆通过非阻塞引导脚本生成本地二维码图片发到聊天里（绝不卡死超时），你用手机微信扫一扫并点确认，顺手给机器人发任意一条消息（收到 4 条欢迎消息即绑定 Owner）；
+2. **发二维码给你扫码**：小豆通过非阻塞引导脚本生成本地二维码图片发到聊天里（绝不卡死超时），你用手机微信扫一扫并点确认，顺手给机器人发任意一条消息（收到 2 条欢迎消息与 3 张无损小豆迎新图片即完成绑定）；
 3. **自动上线**：你回小豆一句「好了」，小豆自动拉起常驻收信引擎、配置 **1 小时保底静默 Monitor（有消息立刻唤醒，空转 0 消耗）** 与 **白天错峰接力 Cron 组**，并进入 **50 分钟分段热态守候**，直接开聊！
 
 > **如果你之前在小豆云电脑里已经扫码绑定过旧版桥接**：在仓库根目录放一个 `.env.xiaodou` 指向原来的 `ILINK_DATA_DIR`（含 `session.json` 和 `owner.json`），`xiaodou-onboard.sh` 会自动识别已有登录态，**免重扫、免重绑**直接升级。
@@ -54,14 +54,14 @@
         └────────────────┬────────────────┘
                          ▼
    xiaodou-warm-wait.sh（50 分钟热态连聊：每段 200s < 300s，CONTINUE_WAIT + --continue 无缝续接）
-   · 回复后连续 50 分钟内发追问，1 秒轮询检出并 ~5–15 秒秒回（15 × 200s 分段实测稳定）
+   · 回复后连续 50 分钟内发追问，1 秒轮询检出并 ~5–15 秒秒回（每段最多 200 秒，50 分钟为目标值）
 ```
 
 | 方案 / 环节 | 模式 A：小豆本体回复（默认） | 模式 B：`XIAODOU_RECEIVER_MODE=llm`（可选） |
 | --- | --- | --- |
 | **谁来思考回复** | **小豆本体**（可用小豆自带工具/联网/连接器/记忆） | 任意 OpenAI 兼容 API（火山方舟豆包 / DeepSeek 等） |
 | **冷启动首条等待** | 12 条接力（每条守 240s）下 **约 80% 时段 10–30 秒级命中**，最差 1 分钟 | **随时 3–8 秒直接秒回**（`LLM_MERGE_WINDOW=3`） |
-| **聊起来后的追问** | **50 分钟内 ~5–15 秒秒回**（`200s × 15` 分段热态守候，实测 45+ 分钟不断连） | **约 3–8 秒秒回** |
+| **聊起来后的追问** | **50 分钟内 ~5–15 秒秒回**（`200s × 15` 分段热态守候，实测为 15 轮 × 180 秒，尚未验证 50 分钟） | **约 3–8 秒秒回** |
 | **闲置额外消耗** | Monitor 闲置 `decision=silent` **0 消耗** | 0 小豆额度消耗，仅按实际消息调外部 API |
 | **对话记录与保活** | 写入 `chatlog.md` + `memory-events.jsonl`，1h Monitor 保活 | 同样自动写入 `chatlog.md`，1h Monitor 保活 |
 
@@ -95,7 +95,7 @@
 | 任务类型 | 频率 / 参数 | 执行内容 | 作用 |
 | --- | --- | --- | --- |
 | **全天保活 + 唤醒 Monitor（必配）** | `poll_interval_secs=3600`（每 1 小时），`script_timeout_secs=60` | `bash <REPO>/examples/xiaodou/xiaodou-monitor.sh`（严格只读） | 0 消耗巡检；有未读消息、收信掉线或 Token 过期立即唤醒 |
-| **白天错峰接力 Cron（最多 12 条，渐进创建）** | `0/5/10/.../55 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-17,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh` + 分段热态 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，240s 接力守候 + 50 分钟热态连聊 |
+| **白天错峰接力 Cron（最多 12 条，渐进创建）** | `0/5/10/.../55 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-16,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh` + 分段热态 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，240s 接力守候 + 50 分钟热态连聊 |
 | **月度运维 Cron（可选）** | `0 4 1 * *`（每月 1 日 04:00） | `rotate-chatlog` + `prune-media` | 归档往月聊天记录并清理过期媒体 |
 
 ---
@@ -156,6 +156,7 @@ python3 -m unittest discover -s tests -v
 ## 致谢
 
 - 基于开源项目 [gfydfhcf/wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge)（MIT License）深度改造，致谢原作者提供了极其扎实的 `ilink.py` 协议客户端、两段式提交、幂等账本与拟人化回复设计。
+- 上下文压缩与长期记忆架构参考并致谢开源项目 [mem0ai/mem0](https://github.com/mem0ai/mem0)。
 - 微信官方协议来自腾讯 iLink / openclaw-weixin 生态。
 
 ## License

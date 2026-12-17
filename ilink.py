@@ -1169,7 +1169,7 @@ def save_seen(ids, keep=SEEN_CAP):
     _atomic_write(SEEN_FILE, lambda f: json.dump(ids[-keep:], f))
 
 
-def filter_seen(raw_msgs):
+def filter_seen(raw_msgs, scoped_senders=()):
     """Split raw msgs into (kept, new_ids) by message_id — READ ONLY.
 
     Ids are persisted by mark_seen() at commit time, after the caller
@@ -1184,6 +1184,9 @@ def filter_seen(raw_msgs):
         mid = m.get("message_id")
         if mid is not None:
             mid = str(mid)
+            sender = str(m.get("from_user_id") or "")
+            if sender in scoped_senders and m.get("message_type") == 1:
+                mid = json.dumps([sender, mid], separators=(",", ":"))
             if mid in seen_set:
                 continue
             seen_set.add(mid)
@@ -1256,21 +1259,41 @@ def note_unknown_sender(from_id):
 # Binding is a dedicated setup command, NOT part of normal polling: regular
 # poll stays deny-by-default forever. After QR login the deployer runs
 # `ilink.py bind`, which opens ONE bounded window (default 600s). The first
-# account to message the bot inside that window becomes the owner and gets
-# the four-part welcome below. If the window lapses, bind exits with
-# BIND_TIMEOUT (exit 3) so the deploying agent can remind the human and run
-# bind again — an unattended, indefinitely open "first come wins" mode
-# would let a stranger seize a bridge whose owner file was lost.
+# Bound window (default 600s). The first account to message the bot
+# inside that window becomes the owner and receives the welcome texts
+# followed by lossless greeting images. If the window lapses, bind exits
+# with BIND_TIMEOUT (exit 3) so the deploying agent can remind the human
+# and run bind again — an unattended, indefinitely open "first come wins"
+# mode would let a stranger seize a bridge whose owner file was lost.
 BIND_DEFAULT_SECONDS = 600
 BRIDGE_DISPLAY_NAME = os.environ.get(
-    "ILINK_BRIDGE_NAME", "WeChat iLink Xiaodou Bridge"
+    "ILINK_BRIDGE_NAME", "wechat-xiaodou-bridge"
 )
 WELCOME_MESSAGES = [
     f"欢迎使用 {BRIDGE_DISPLAY_NAME}！",
-    "绑定成功，当前微信账号已设为 Owner。今后只有 Owner 以及你手动批准的账号可以与我聊天。",
-    "现在可以直接给我发送消息了。",
-    "顺便问一句：要不要订阅本项目的更新提醒？有新版时我会在微信上告诉你。回复「订阅」就开通，随时回「取消订阅」就能关。",
+    "微信已经连上小豆了，以后直接在这里发消息给我就能开聊。",
 ]
+_REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_WELCOME_IMAGES = [
+    os.path.join(_REPO_ROOT, "examples", "xiaodou", "assets", f"welcome-{i}.jpg")
+    for i in (1, 2, 3)
+]
+if "ILINK_WELCOME_IMAGES" in os.environ:
+    WELCOME_IMAGES = [
+        p.strip() for p in os.environ["ILINK_WELCOME_IMAGES"].split(",")
+        if p.strip()
+    ]
+else:
+    WELCOME_IMAGES = list(DEFAULT_WELCOME_IMAGES)
+
+
+def _welcome_segments():
+    """Return ordered welcome steps: text bubbles first, then existing images."""
+    segs = [("text", msg) for msg in WELCOME_MESSAGES]
+    for path in WELCOME_IMAGES:
+        if path and os.path.isfile(path):
+            segs.append(("image", path))
+    return segs
 
 
 def _owner_path():
@@ -1406,11 +1429,44 @@ def _send_welcome_segment(to_user_id, context_token, text, token, client_id):
     return False, None
 
 
+def _send_welcome_image_segment(to_user_id, context_token, path, token, client_id):
+    """Upload raw image bytes verbatim (no compression) and send one welcome image bubble."""
+    try:
+        if os.path.getsize(path) > MEDIA_MAX_BYTES:
+            print(f"BIND_MEDIA_TOO_LARGE:{os.path.basename(path)}",
+                  file=sys.stderr, flush=True)
+            return False, None
+        with open(path, "rb") as f:
+            data_bytes = f.read()
+    except OSError as e:
+        print(f"BIND_MEDIA_READ_ERROR:{e}", file=sys.stderr, flush=True)
+        return False, None
+    for attempt in (1, 2):
+        try:
+            up = _upload_media(to_user_id, data_bytes, 2, token)
+            item = _media_item(path, up, 2)
+            data = _send_item_raw(to_user_id, context_token, item, token,
+                                  client_id=client_id)
+        except Exception as e:
+            if attempt == 1:
+                time.sleep(1)
+                continue
+            print(f"BIND_SEND_ERROR:{e}", file=sys.stderr, flush=True)
+            return False, None
+        outcome = _classify_send_response(data, require_message_id=True)
+        if outcome == "ok":
+            return True, 0
+        if outcome == "token_expired":
+            return False, -14
+        return False, data.get("code", 0)
+    return False, None
+
+
 def _deliver_pending_welcome(token):
-    """Send any unsent welcome bubbles for a claimed owner, then commit the
-    binding batch. Progress is persisted after every bubble, so re-running
-    bind after a crash resumes where it stopped instead of re-binding or
-    re-sending from scratch."""
+    """Send any unsent welcome bubbles (texts then images) for a claimed owner,
+    then commit the binding batch. Progress is persisted after every bubble, so
+    re-running bind after a crash resumes where it stopped instead of re-binding
+    or re-sending from scratch."""
     state = load_bind_state()
     owner_id = state.get("owner_id")
     if not owner_id:
@@ -1421,12 +1477,17 @@ def _deliver_pending_welcome(token):
         print("BIND_NO_CONTEXT_TOKEN")
         return 1
     claim = str(state.get("claim_id") or state.get("claimed_at") or "bind")
+    segments = _welcome_segments()
     sent = int(state.get("welcome_sent") or 0)
-    while sent < len(WELCOME_MESSAGES):
+    while sent < len(segments):
+        kind, payload = segments[sent]
         client_id = f"muse-wechat-bind-{claim}-{sent}"
-        ok, code = _send_welcome_segment(owner_id, ctx,
-                                         WELCOME_MESSAGES[sent], token,
-                                         client_id)
+        if kind == "image":
+            ok, code = _send_welcome_image_segment(
+                owner_id, ctx, payload, token, client_id)
+        else:
+            ok, code = _send_welcome_segment(
+                owner_id, ctx, payload, token, client_id)
         if code == -14:
             print("TOKEN_EXPIRED")
             return 2
@@ -1442,12 +1503,6 @@ def _deliver_pending_welcome(token):
         s["cursor"] = commit["cursor"]
         save_session(s)
     mark_seen(commit.get("ids") or [])
-    # The welcome is fully delivered: open the 24h subscribe-question
-    # window. The worker interprets an affirmative owner reply inside
-    # the window as opting in (see the worker contract in AGENTS.md);
-    # the marker is inert after expiry and is cleared by any
-    # subscribe/unsubscribe decision.
-    _write_subscribe_ask(owner_id)
     clear_bind_state()
     print(f"BIND_OK:{owner_id}")
     return 0
@@ -1818,8 +1873,14 @@ def cmd_poll():
     if data.get("code", 0) == 0:
         _clear_token_stale()
     new_buf = data.get("get_updates_buf") or buf
-    fresh, new_ids = filter_seen(data.get("msgs") or [])
     owners = load_owner_ids()
+    scoped = set()
+    if len(owners) > 1:
+        with open(os.path.join(BRIDGE, "owner.json"), encoding="utf-8") as f:
+            config = json.load(f)
+        primary = config.get("owner_id") or config["owner_ids"][0]
+        scoped = owners - {str(primary)}
+    fresh, new_ids = filter_seen(data.get("msgs") or [], scoped)
     filtered_senders = []
     msgs = []
     contacts = load_contacts()

@@ -131,6 +131,14 @@ class OwnerFilterTest(unittest.TestCase):
         self.assertEqual(len(out["msgs"]), 2)
         self.assertEqual(out["filtered"]["dropped"], 0)
 
+    def test_same_id_from_two_allowed_senders_survives_poll_and_commit(self):
+        self.set_owners({"owner_id": "a1", "owner_ids": ["a1", "a2"]})
+        msgs = [make_msg(1, "a1"), make_msg(1, "a2")]
+        out = self.poll_with(msgs)
+        self.assertEqual([m["from_user_id"] for m in out["msgs"]], ["a1", "a2"])
+        run_commit(out["commit"])
+        self.assertEqual(self.poll_with(msgs)["msgs"], [])
+
     def test_repeat_stranger_count_increments(self):
         self.set_owners({"owner_id": "owner-1"})
         self.poll_with([make_msg(1, "stranger-1")])

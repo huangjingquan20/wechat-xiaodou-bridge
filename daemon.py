@@ -318,6 +318,7 @@ def collect_burst(first_msgs, first_commits, merge_window=None):
                 out.append(m)
                 continue
             try:
+                mid = (m.get("from_user_id"), mid)
                 dup = mid in seen_ids
             except TypeError:
                 out.append(m)  # unhashable id: keep, never drop
@@ -732,6 +733,7 @@ def _merge_queue_msgs(existing, incoming):
             out.append(m)
             continue
         try:
+            mid = (m.get("from_user_id"), mid)
             if mid in seen:
                 continue
             seen.add(mid)

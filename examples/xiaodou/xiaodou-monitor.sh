@@ -4,10 +4,11 @@
 #
 # Contract compliance:
 #   * Finishes in a few seconds and NEVER leaves resident background children.
-#   * Prints `decision=silent` when everything is healthy (0 model cost).
-#   * Prints `decision=wake` with `reason=...` and `details=...` when the
-#     resident receiver died, WeChat token expired, poll has been failing,
-#     or the queue is stuck/corrupt.
+#   * Exits 0 and emits ONE single-line UTF-8 JSON object (<= 16 KiB):
+#       {"decision": "silent"|"wake", "reason": "<non-empty>", "payload": {...}}
+#   * Returns decision="silent" (reason="ok") when everything is healthy (0 model cost).
+#   * Returns decision="wake" with failure/queue reasons when the resident receiver
+#     died, WeChat token expired, poll has been failing, or the queue is stuck/corrupt.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

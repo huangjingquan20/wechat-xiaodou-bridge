@@ -44,7 +44,7 @@
 1. **收信零阻塞**：`daemon.py --queue-only` 收到消息 **< 1 秒**即写入 `state/ilink-pending.json` 并立刻点亮微信“正在输入...”，不做 25 秒阻塞合并（连发合并由小豆发前 `recheck` 完成）。
 2. **合法错峰接力（`ILINK_CRON_WAIT_SECS=240`）**：每条 1 小时 Cron 间隔严格为 `3600s` 完全合规；启动后 `xiaodou-check.sh` 持非阻塞 `ilink-cron-wait.lock` 前台轻守 `240s`（安全低于 `300s` Bash 上限），最多 12 条分 3 批渐进错峰（每 5 分钟一班）即可覆盖白天 ~80% 时段，消息落地 1 秒内认领，冷启动压进 **10–30 秒级**。
 3. **10 分钟分段热态守候（`ILINK_WARM_IDLE=600` / `ILINK_WARM_CALL_CAP=200`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **10 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，连续 3 段正好覆盖 10 分钟，单局总上限默认 30 分钟（`1800s`）。
-4. **Monitor 有未读消息立刻唤醒（`ILINK_MONITOR_PENDING_STALE_SECS=0`）**：每当 `xiaodou-monitor.sh` 巡检发现 `ilink-pending.json` 非空（且当前没有活跃热态 Worker 或正在处理的批次），立刻返回 `decision=wake` + `reason=pending_messages`，夜间与保底时段不再等 15 分钟积压阈值。
+4. **Monitor 有未读消息立刻唤醒（`ILINK_MONITOR_PENDING_STALE_SECS=0`）**：`xiaodou-monitor.sh` 严格按小豆 Monitor 协议输出单行 UTF-8 JSON（`{"decision":"silent"|"wake","reason":"...","payload":{...}}`，`<= 16 KiB`）；每当巡检发现 `ilink-pending.json` 非空（且当前没有活跃热态 Worker 或正在处理的批次），立刻返回 `decision="wake"` + `reason="pending_messages"`，夜间与保底时段不再等 15 分钟积压阈值。
 5. **可选 3–8 秒全天候模式（`XIAODOU_RECEIVER_MODE=llm`）**：在 `.env.xiaodou` 设置 `XIAODOU_RECEIVER_MODE=llm` 与 `LLM_API_KEY` 并执行 `xiaodou-receiver.sh restart`，即可全天秒回并自动把对话写进 `chatlog.md`，同时继续由 `xiaodou-monitor.sh` 每小时保活巡检。
 
 ## 文件清单
@@ -57,7 +57,7 @@
 | `xiaodou-receiver.sh` | 管理后台收信进程（支持 `XIAODOU_RECEIVER_MODE=queue\|llm`，`ensure`/`start`/`stop`/`restart`/`status`） |
 | `xiaodou-check.sh` | Cron / 手动巡检入口（自动保活收信 + 一步认领与上下文加载，支持 `--no-wait`） |
 | `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认 1s 轮询、10 分钟空闲 `600s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
-| `xiaodou-monitor.sh` | 1 小时 `Monitor` 严格只读巡检脚本（不留常驻子进程，输出 `decision=silent|wake`） |
+| `xiaodou-monitor.sh` | 1 小时 `Monitor` 严格只读巡检脚本（不留常驻子进程，输出单行 JSON `{"decision":"silent"|"wake",...}`） |
 | `xiaodou_queue.py` | 原子队列、锁、发前连发合并、安全发送、聊天落盘与共享记忆 CLI（纯 Python 标准库） |
 | `xiaodou-qrcode.py` | 扫码助手：当接口只返回 `QR_URL` 时自动尝试落盘本地 `qrcode.png` 供小豆发图展示 |
 

@@ -99,7 +99,7 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
   ```bash
   bash <REPO>/examples/xiaodou/xiaodou-monitor.sh
   ```
-  （严格只读，几秒内结束，**绝不派生常驻后台子进程**；健康且无待处理消息时输出 `decision=silent` 零消耗；有未读消息、进程掉线或 Token 过期时输出 `decision=wake` 唤醒你。）
+  （严格只读，几秒内结束，**绝不派生常驻后台子进程**；严格遵循单行 UTF-8 JSON 协议 `{"decision":"silent"|"wake","reason":"...","payload":{...}}`（<= 16 KiB）：健康且无待处理消息时输出 `decision="silent"` 零消耗；有未读消息、进程掉线或 Token 过期时输出 `decision="wake"` 唤醒你。）
 - **被 Monitor 唤醒后的处置规则（按 `reason` 字段执行）**：
   - 若 `reason` 包含 `receiver_down` 或 `receiver_stale`：先执行 `bash <REPO>/examples/xiaodou/xiaodou-receiver.sh ensure` 自愈拉起（仅收信恢复且无其他告警/消息时静默结束，拉起失败再通知主人）。
   - 若 `reason` 包含 `pending_messages`、`pending_backlog` 或 `processing_stuck`：

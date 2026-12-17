@@ -709,22 +709,33 @@ class XiaodouShellScriptsTest(unittest.TestCase):
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertEqual(r2.stdout.strip(), "RECEIVER_RUNNING")
 
-            # Monitor check sees live receiver + OK health -> decision=silent.
+            # Monitor check sees live receiver + OK health -> single-line JSON decision="silent".
             rm = subprocess.run(["bash", mon_sh, "--offline"], env=env,
                                 capture_output=True, text=True, timeout=15)
             self.assertEqual(rm.returncode, 0, rm.stderr)
-            self.assertIn("decision=silent", rm.stdout)
+            self.assertTrue(rm.stdout.endswith("\n"), rm.stdout)
+            self.assertEqual(len(rm.stdout.splitlines()), 1, rm.stdout)
+            self.assertLessEqual(len(rm.stdout.encode("utf-8")), 16384)
+            mon_ok = json.loads(rm.stdout)
+            self.assertEqual(mon_ok["decision"], "silent")
+            self.assertEqual(mon_ok["reason"], "ok")
+            self.assertIsInstance(mon_ok["payload"], dict)
         finally:
             rs = subprocess.run(["bash", recv_sh, "stop"], env=env,
                                 capture_output=True, text=True, timeout=15)
             self.assertEqual(rs.returncode, 0, rs.stderr)
 
-        # After stop, monitor check sees receiver_down -> decision=wake.
+        # After stop, monitor check sees receiver_down -> single-line JSON decision="wake".
         rm2 = subprocess.run(["bash", mon_sh, "--offline"], env=env,
                              capture_output=True, text=True, timeout=15)
         self.assertEqual(rm2.returncode, 0, rm2.stderr)
-        self.assertIn("decision=wake", rm2.stdout)
-        self.assertIn("receiver_down", rm2.stdout)
+        self.assertTrue(rm2.stdout.endswith("\n"), rm2.stdout)
+        self.assertEqual(len(rm2.stdout.splitlines()), 1, rm2.stdout)
+        self.assertLessEqual(len(rm2.stdout.encode("utf-8")), 16384)
+        mon_wake = json.loads(rm2.stdout)
+        self.assertEqual(mon_wake["decision"], "wake")
+        self.assertIn("receiver_down", mon_wake["reason"])
+        self.assertIsInstance(mon_wake["payload"], dict)
 
     def test_check_sh_full_pipeline_receiver_to_auto_claim(self):
         # Fake ilink.py delivers one owner message on its first poll, then empty.

@@ -963,9 +963,22 @@ def main(argv=None):
         decision, reasons, details = evaluate_monitor_check(
             state_dir, ddir, offline=args.offline
         )
-        print(f"decision={decision}")
-        print(f"reason={','.join(reasons) if reasons else 'ok'}")
-        print(f"details={json.dumps(details, ensure_ascii=False)}")
+        reason = ",".join(reasons) if reasons else "ok"
+        out = {
+            "decision": decision,
+            "reason": reason,
+            "payload": details,
+        }
+        encoded = json.dumps(out, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) > 15360:
+            out["payload"] = {
+                "truncated": True,
+                "pending_count": details.get("pending_count"),
+                "health_exit": details.get("health_exit"),
+                "receiver_running": (details.get("receiver") or {}).get("running"),
+            }
+            encoded = json.dumps(out, ensure_ascii=False)
+        print(encoded)
         return 0
     return 2
 

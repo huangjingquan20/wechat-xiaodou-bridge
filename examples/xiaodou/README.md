@@ -59,7 +59,30 @@
 | `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认 1s 轮询、10 分钟空闲 `600s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
 | `xiaodou-monitor.sh` | 1 小时 `Monitor` 严格只读巡检脚本（不留常驻子进程，输出单行 JSON `{"decision":"silent"|"wake",...}`） |
 | `xiaodou_queue.py` | 原子队列、锁、发前连发合并、安全发送、聊天落盘与共享记忆 CLI（纯 Python 标准库） |
+| `xiaodou_memory.py` | 内置零依赖 **Mem0 风格上下文压缩与长期记忆引擎**（`ADD`/`UPDATE`/`DELETE`/`NOOP` 整合、BM25+实体混合检索、滚动摘要与热聊换轮控制） |
 | `xiaodou-qrcode.py` | 扫码助手：当接口只返回 `QR_URL` 时自动尝试落盘本地 `qrcode.png` 供小豆发图展示 |
+
+## Mem0 风格上下文压缩与自动触发节点
+
+仓库开箱即自带纯 Python 标准库实现的 **Mem0 上下文压缩引擎**（零外部依赖、不强求额外 API Key，一句话部署时自动启用），借鉴 [mem0ai/mem0](https://github.com/mem0ai/mem0) 核心思想把冗长原始聊天流水压成「**原子事实记忆 + 滚动摘要 + 固定预算近期窗口**」：
+
+| 触发节点 | 触发条件（默认阈值） | 自动执行动作 |
+| --- | --- | --- |
+| **1. 冷启动认领时** | `xiaodou-check.sh` / `check --auto-claim` | 根据来信内容做 **BM25（含中文二元词）+ 实体匹配 + 时间重要度衰减** 混合检索，输出严格控制在 `3200` 字符内的压缩上下文（`relevant_memories` + `rolling_summary` + 最近 `6` 轮裁剪流水） |
+| **2. 回复收尾与阈值压缩** | 每次 `complete` 后；且满足 **未压缩满 `8` 轮 / 未压缩流水 ≥ `4000` 字 / 活跃记忆 ≥ `80` 条** 任一条件 | 过滤密码/Token 后提炼新事实，自动执行 `ADD` / `UPDATE` / `DELETE` / `NOOP` 语义整合，并生成滚动摘要、合并近义重复、按重要度裁剪过期记忆 |
+| **3. 热态长聊自动换轮** | 单轮热态会话累计达 **`10` 轮** 或 **`12000` 字符** | 强制完成一次摘要压缩并清除 `ilink-warm.json`，返回 `warm_handoff=true` 通知小豆结束本轮长会话，下一条微信以紧凑记忆全新冷启动（若尚有未处理 `pending` 会智能延后到清完队列再换轮） |
+| **4. `--llm` 秒回模式 & 月度运维** | 每轮 `daemon.py --llm` 调用；或每月 1 日维护 Cron | 自动把长期记忆+滚动摘要拼入 system prompt，近期历史仅保留最后 `6` 条并按 `600` 字/条裁剪；维护 Cron 额外执行 `memory compact --force` |
+
+常用记忆命令（先 `source examples/xiaodou/env.sh`）：
+
+```bash
+python3 examples/xiaodou/xiaodou_queue.py memory stats
+python3 examples/xiaodou/xiaodou_queue.py memory search "<关键词>"
+python3 examples/xiaodou/xiaodou_queue.py memory list
+python3 examples/xiaodou/xiaodou_queue.py memory add "主人每周五下午4点要开周会" --category decision
+python3 examples/xiaodou/xiaodou_queue.py memory delete <mem-id>
+python3 examples/xiaodou/xiaodou_queue.py memory compact --force
+```
 
 ## 常用配置（`.env.xiaodou`）
 
@@ -88,6 +111,21 @@ ILINK_WARM_IDLE=600
 ILINK_WARM_CALL_CAP=200
 ILINK_WARM_TOTAL=1800
 ILINK_WARM_POLL=1
+
+# Mem0 风格上下文压缩与长期记忆调优
+ILINK_MEMORY_ENABLED=1               # 设为 0 可关闭压缩回退为原始流水
+XIAODOU_MEMORY_ENGINE=builtin        # builtin（默认零依赖）| mem0（可选桥接官方 mem0ai SDK）
+ILINK_CTX_CHAR_BUDGET=3200           # 冷启动压缩上下文字符预算
+ILINK_RECENT_TURNS=6                 # 保留最近完整对话轮数（12 行）
+ILINK_CHATLOG_LINE_MAX_CHARS=240     # 单行聊天记录最大裁剪字符
+ILINK_MEMORY_TOP_K=8                 # 每次检索最多注入长期记忆条数
+ILINK_COMPACT_EVERY_TURNS=8          # 每隔多少轮自动触发滚动摘要压缩
+ILINK_COMPACT_CHATLOG_CHARS=4000     # 未压缩 chatlog 达多少字符立即触发压缩
+ILINK_MEMORY_MAX_ACTIVE=80           # 活跃长期记忆上限（超出自动去重与淘汰低分项）
+ILINK_WARM_MAX_TURNS=10              # 单次热态连聊最多承接多少轮后自动换轮释放上下文
+ILINK_WARM_MAX_CHARS=12000           # 单次热态连聊累计字数上限
+LLM_RECENT_MSGS=6                    # --llm 模式每次随请求发送的最近消息条数
+LLM_MSG_MAX_CHARS=600                # --llm 模式单条历史消息最大字符数
 ```
 
 ## 共享锁与防重机制

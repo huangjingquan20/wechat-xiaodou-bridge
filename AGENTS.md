@@ -105,7 +105,7 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
   - 若 `reason` 包含 `pending_messages`、`pending_backlog` 或 `processing_stuck`：
     1. 立即执行 `bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait` 一步原子认领并加载冷启动上下文；
     2. 若输出 `action == "work"`，按第 3 节「单批消息处理契约」完成思考、发前 `recheck`、幂等发送与 `complete` 落盘；
-    3. 本批 `complete` 后立刻进入 **10 分钟分段热态守候**：
+    3. 若 `complete` 输出 `warm_handoff == true`，**不要再运行 `xiaodou-warm-wait.sh`**，直接安静结束本轮（系统已完成摘要压缩并清理热态会话，下次收信会以精简上下文全新冷启动）；否则进入 **10 分钟分段热态守候**：
        - 运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh`；
        - 若输出 `NEW_MESSAGES`：调 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim` 认领下一批回复并 `complete`，然后重跑无参数的 `xiaodou-warm-wait.sh` 重置 10 分钟倒计时；
        - 若输出 `CONTINUE_WAIT`：说明当前 200 秒安全段到点、但 10 分钟热态窗口还没结束，立即运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue` 无缝续接；
@@ -136,11 +136,12 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
    - 若 action == "no_work"：立刻安静结束本轮，不要发任何多余消息或调用其他工具。
    - 若 action == "alert"：按 <REPO>/AGENTS.md 第 3.8 节告警条款，用一句话在主聊天汇报（如 token 过期提醒重新扫码），然后结束本轮。
    - 若 action == "work"：按 <REPO>/AGENTS.md 第 3 节「单批消息处理契约」完成思考、发前 recheck、幂等发送与 complete 落盘。
-3. 本批发送并 complete 后，进入 10 分钟分段热态守候循环：
-   运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh
-   - 输出 NEW_MESSAGES：运行 python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim 认领下一批（无需重读上下文），回复并 complete 后重新运行无参数的 xiaodou-warm-wait.sh 重置 10 分钟倒计时；
-   - 输出 CONTINUE_WAIT：运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue 续接当前 10 分钟守候；
-   - 输出 IDLE_TIMEOUT 或 TOTAL_CAP：安静结束本轮。
+3. 检查 `complete` 输出的 JSON：
+   - 若 `warm_handoff == true`：跳过热态守候，直接安静结束本轮（上下文已自动压缩落盘，下一条微信将轻装冷启动）。
+   - 否则进入 10 分钟分段热态守候循环，运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh：
+     - 输出 NEW_MESSAGES：运行 python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim 认领下一批（无需重读上下文），回复并 complete；若此时返回 warm_handoff == true 则安静结束本轮，否则重新运行无参数的 xiaodou-warm-wait.sh 重置 10 分钟倒计时；
+     - 输出 CONTINUE_WAIT：运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue 续接当前 10 分钟守候；
+     - 输出 IDLE_TIMEOUT 或 TOTAL_CAP：安静结束本轮。
 ```
 
 ### 2.4 可选 24 小时 3–8 秒即时回复模式（`XIAODOU_RECEIVER_MODE=llm`）
@@ -161,7 +162,7 @@ LLM_MERGE_WINDOW=3
 
 每月 1 日凌晨 04:00（`0 4 1 * *`）：
 ```bash
-source <REPO>/examples/xiaodou/env.sh && python3 ilink.py rotate-chatlog && python3 ilink.py prune-media
+source <REPO>/examples/xiaodou/env.sh && python3 <REPO>/ilink.py rotate-chatlog && python3 <REPO>/ilink.py prune-media && python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory compact --force
 ```
 
 ### 2.6 上线自检并立即清理已入队消息
@@ -182,8 +183,13 @@ bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 ### 3.1 只回复白名单主人 & 认领续租
 
 - 代码层已在 `ilink.py poll` 强制过滤 `owner.json` 白名单，你认领到的批次一定是主人发来的。
-- 冷启动时 `xiaodou-check.sh` 会自动完成 `claim`（生成并 `touch` 了 `state/ilink-processing.json`）并一并返回 `context.recent_chatlog`（最近 30 行聊天记录）和新鲜的 `context.shared_context`（6 小时内有效；过期/缺失自动忽略，若与长期记忆冲突以长期记忆为准）。
-- 热态循环（`NEW_MESSAGES` 之后）只需运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**。
+- 冷启动时 `xiaodou-check.sh` 会自动完成 `claim`（生成并 `touch` 了 `state/ilink-processing.json`），同时内置 **Mem0 风格上下文压缩层** 根据主人本轮来信自动检索并严格按 `ILINK_CTX_CHAR_BUDGET=3200` 字符预算返回：
+  - `context.relevant_memories`：混合检索（BM25 + 实体匹配 + 时间重要度衰减）命中的最相关长期记忆（默认 Top 8）；
+  - `context.rolling_summary`：自动滚动压缩的早期历史摘要；
+  - `context.recent_chatlog`：最近 `ILINK_RECENT_TURNS=6` 轮（12 行，单行裁剪上限 `240` 字）；
+  - `context.shared_context`：6 小时内新鲜的跨通道共享快照（过期/缺失自动忽略，与长期记忆冲突时以长期记忆为准）；
+  - `context.compression`：压缩前后字符数与压缩率统计。
+- 热态循环（`NEW_MESSAGES` 之后）只需运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**；若单局热聊达到 `ILINK_WARM_MAX_TURNS=10` 轮或累计 `12000` 字符，`complete` 会返回 `warm_handoff == true`，此时遵守第 2.3 节停止继续守候以便下一轮轻装重启。
 - **长耗时续租**：如果查资料、调连接器或读大文件超过 60 秒，运行一次 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py touch` 续租（防 10 分钟超时回收引发重复处理）；超过 30 秒可顺手刷新 `python3 <REPO>/ilink.py typing <from_user_id> start`。
 
 ### 3.2 真正看懂主人发的内容（图片 / 文件 / 引用）
@@ -234,9 +240,9 @@ python3 <REPO>/examples/xiaodou/xiaodou_queue.py recheck
 - **发送失败绝不手动重试**：`ilink.py` 内部已用同一个 `client_id` 重试一次，手动重试会导致微信重复投递。
 - **发图片/文件/视频**：用 `ilink.py send-image` / `send-file` / `send-video`（均支持 `--key`），主动推送用 `ilink.py proactive` / `proactive-image` / `proactive-file`。
 
-### 3.7 收尾落盘与双通道记忆互通
+### 3.7 收尾落盘、Mem0 记忆整合与上下文自动压缩
 
-发送完成后，立即清理处理中标记、追加聊天日志，并在有新事实时写回记忆事件（最多 3 条；只记有明确来源消息的新决定/项目进展/待办，不记猜测、已有长期记忆或任何密码/Token/验证码）：
+发送完成后，立即清理处理中标记、追加聊天日志；有明确新事实/修改/作废时写回 `events`（最多 3 条；可选传 `"op": "ADD"|"UPDATE"|"DELETE"` 与 `"target_id"`，否则由内置 Mem0 引擎按语义相似度自动判别 `ADD`/`UPDATE`/`NOOP` 并过滤密钥/Token/验证码）：
 
 ```bash
 source <REPO>/examples/xiaodou/env.sh
@@ -245,15 +251,16 @@ python3 <REPO>/examples/xiaodou/xiaodou_queue.py complete --stdin-json <<'EOF'
   "user_text": "主人本轮消息摘要",
   "bot_text": "你本轮回复摘要",
   "events": [
-    {"type": "fact", "content": "仅当本轮产生值得主聊天知道的新事实时才填，否则传空数组 []", "ref": "<first_message_id>"}
+    {"type": "fact", "content": "仅当本轮产生值得记住的新事实时才填，否则传空数组 []", "ref": "<first_message_id>"}
   ]
 }
 EOF
 ```
 
-- 聊天记录追加至 `$ILINK_DATA_DIR/chatlog.md`（与 `ilink.py stats` 和 `ilink.py rotate-chatlog` 兼容）。
-- 记忆事件追加至 `$ILINK_HOOK_STATE_DIR/memory-events.jsonl`（自动保留最新 200 行）。
-- 主聊天可随时读取这两个文件了解微信里聊过什么，也可把近期主聊天决定写入 `$ILINK_HOOK_STATE_DIR/shared-context.md`（首部带 `version: N` 和 `updated_at: 2026-...+08:00`）同步给微信冷启动。
+- 聊天记录追加至 `$ILINK_DATA_DIR/chatlog.md`；原始事件追加至 `$ILINK_HOOK_STATE_DIR/memory-events.jsonl`（保留最新 200 行）；结构化长期记忆与审计历史落盘于 `$ILINK_HOOK_STATE_DIR/memory-store.json`，滚动摘要落盘于 `$ILINK_HOOK_STATE_DIR/memory-summary.json`。
+- **自动压缩触发**：每满 `8` 轮未压缩对话、未压缩历史超过 `4000` 字符、活跃记忆触及 `80` 条或热聊触发 `warm_handoff` 时，`complete` 会自动完成摘要提炼、近似记忆去重归并与过期低分裁剪。
+- 若返回的 JSON 中包含 `"warm_handoff": true`，说明本轮热态窗口的对话上下文已经较长且后台已帮你自动压缩完毕——**立即停止调用 `xiaodou-warm-wait.sh` 并结束本轮**。
+- 主聊天可随时读取 `chatlog.md` / `memory-store.json` / `memory-summary.json`，或用 `xiaodou_queue.py memory search "<关键词>"` 检索历史，也可把近期主聊天决定写入 `$ILINK_HOOK_STATE_DIR/shared-context.md`（首部带 `version: N` 和 `updated_at: 2026-...+08:00`）同步给微信冷启动。
 
 ### 3.8 告警闭环与更新说明
 
@@ -277,10 +284,13 @@ EOF
 常用排障与自检命令（先 `source <REPO>/examples/xiaodou/env.sh`）：
 
 ```bash
-bash examples/xiaodou/xiaodou-receiver.sh status   # 查常驻收信进程与心跳
-python3 ilink.py health                            # 全面自检（登录态、在线探活、队列、收信心跳、错误）
-python3 ilink.py smoke-test                        # 端到端冒烟测试（发真实文本+1x1图，加 --no-send 仅探活）
-python3 ilink.py stats                             # 纯本地统计快照（今日对话、发送审计、媒体占用）
+bash examples/xiaodou/xiaodou-receiver.sh status                    # 查常驻收信进程与心跳
+python3 ilink.py health                                             # 全面自检（登录态、在线探活、队列、收信心跳、错误）
+python3 ilink.py smoke-test                                         # 端到端冒烟测试（发真实文本+1x1图，加 --no-send 仅探活）
+python3 ilink.py stats                                              # 纯本地统计快照（今日对话、发送审计、媒体占用）
+python3 examples/xiaodou/xiaodou_queue.py memory stats              # 查 Mem0 压缩记忆库、摘要与压缩统计
+python3 examples/xiaodou/xiaodou_queue.py memory search "<关键词>"  # 按 BM25+实体检索长期记忆
+python3 examples/xiaodou/xiaodou_queue.py memory compact --force    # 手动强制触发一次滚动摘要与去重压缩
 ```
 
 ### 日常规则提醒

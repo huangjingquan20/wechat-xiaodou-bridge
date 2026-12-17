@@ -41,10 +41,14 @@ if ! python3 -c "import qrcode, PIL" >/dev/null 2>&1 && ! command -v qrencode >/
   python3 -m pip install --quiet "qrcode[pil]" || echo "WARN: optional qrcode[pil] install skipped; QR_URL will still work."
 fi
 
-# 4. Run ilink.py preflight.
+# 4. Initialize / verify built-in Mem0 context compression layer.
+python3 "$SCRIPT_DIR/xiaodou_queue.py" memory stats >/dev/null
+echo "MEMORY_OK:engine=${XIAODOU_MEMORY_ENGINE:-builtin}"
+
+# 5. Run ilink.py preflight.
 python3 "$ILINK_CLIENT" preflight
 
-# 5. Report whether session / owner already exist in ILINK_DATA_DIR.
+# 6. Report whether session / owner already exist in ILINK_DATA_DIR.
 has_session=0
 has_owner=0
 [ -s "$ILINK_DATA_DIR/session.json" ] && has_session=1

@@ -82,6 +82,9 @@
 - **连发消息合并**：发送前调 `xiaodou_queue.py recheck`，思考期间新到的消息自动合并，一条综合回复（或自然 2–3 短气泡）应对整批连发。
 - **多模态与主动推送**：支持收发图片、文件、视频（AES-128-ECB 加密 CDN + 断点续传）、收语音自动转写、主动推送文本与媒体。
 - **告警闭环**：Token 过期首次报 + 每小时复报、轮询连续失败满 10 分钟告警、恢复正常主动报平安、`TOKEN_STALE` 临时抖动不误报。
+- **内置 Mem0 风格自动上下文压缩（零依赖开箱即用）**：借鉴 [mem0ai/mem0](https://github.com/mem0ai/mem0) 理念内置 `xiaodou_memory.py`（并支持 `XIAODOU_MEMORY_ENGINE=mem0` 可选对接官方 `mem0ai` SDK）：
+  - **混合检索 + 严格预算**：冷启动按来信自动做 BM25（含中文分词）+ 实体匹配 + 时间衰减检索，总上下文压入 `3200` 字符预算内（Top 8 长期记忆 + 滚动摘要 + 最近 `6` 轮对话），解决长对话越来越慢的问题；
+  - **全自动 4 节点触发压缩**：回复收尾自动做 `ADD`/`UPDATE`/`DELETE`/`NOOP` 记忆整合与密钥过滤，并在满 `8` 轮 / `4000` 字 / `80` 条记忆或热聊达 `10` 轮（`warm_handoff`）时自动触发滚动摘要与热聊换轮释放上下文，`--llm` 模式同步受控于 `LLM_RECENT_MSGS=6`。
 - **多模式自由切换**：默认由小豆本体回复，也支持在 `.env.xiaodou` 中设 `XIAODOU_RECEIVER_MODE=llm` 一键切换任意 OpenAI 兼容 API（3–8 秒即时回复且对话照样写进 `chatlog.md`），同时保留 `daemon.py --echo` 与原 `examples/muse-hook/`。
 
 ---
@@ -121,6 +124,7 @@ source examples/xiaodou/env.sh
 python3 ilink.py health                               # 全面健康自检（含收信心跳）
 python3 ilink.py smoke-test [--no-send]               # 端到端冒烟测试
 python3 ilink.py stats                                # 纯本地统计快照
+python3 examples/xiaodou/xiaodou_queue.py memory stats  # 查看 Mem0 长期记忆与压缩率统计
 python3 ilink.py proactive <owner_id> -               # 主动推送文本（正文走 stdin）
 ```
 

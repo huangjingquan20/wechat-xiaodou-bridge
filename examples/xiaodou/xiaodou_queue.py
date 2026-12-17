@@ -28,6 +28,13 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+try:
+    import xiaodou_memory as xm
+except Exception:  # fallback if standalone copy omits sibling module
+    xm = None
 
 DRIVER_LOCK_NAME = "ilink-driver.lock"
 QUEUE_LOCK_NAME = "ilink-queue.lock"
@@ -350,8 +357,17 @@ def _summarize_batch(msgs):
 
 
 def load_cold_context(state_dir, ddir, chatlog_lines=30,
-                      shared_max_age_hours=6, now=None):
-    """Read recent chatlog tail and fresh shared-context snapshot (cold start)."""
+                      shared_max_age_hours=6, query="", user_id="owner", now=None):
+    """Read Mem0-compressed context (or raw tail if memory compression disabled)."""
+    if xm is not None and xm.is_memory_enabled():
+        return xm.build_compressed_context(
+            state_dir, ddir,
+            query=query,
+            user_id=user_id,
+            chatlog_lines=chatlog_lines,
+            shared_max_age_hours=shared_max_age_hours,
+            now=now,
+        )
     if now is None:
         now = int(time.time())
     chatlog_path = os.path.join(ddir, CHATLOG_NAME)
@@ -396,6 +412,7 @@ def load_cold_context(state_dir, ddir, chatlog_lines=30,
         "shared_context_path": shared_path,
         "shared_context_status": shared_status,
         "shared_context": shared_text,
+        "compression": {"enabled": False},
     }
 
 
@@ -466,14 +483,19 @@ def touch_processing(state_dir):
 
 
 def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
-                        events=None, write_chatlog=True):
-    """Remove ilink-processing.json, append chatlog.md and memory-events.jsonl."""
+                        events=None, write_chatlog=True, user_id="owner", ref=""):
+    """Remove ilink-processing.json, append chatlog/events, consolidate & compact Mem0."""
     proc_path = os.path.join(state_dir, PROCESSING_NAME)
     pending_path = os.path.join(state_dir, PENDING_NAME)
     removed = False
     pending_empty = True
+    proc_ref = ref
     with queue_lock(state_dir):
         if os.path.exists(proc_path):
+            if not proc_ref:
+                p_in, _ = _read_queue_strict(proc_path, ddir=ddir, quarantine=False)
+                if p_in and isinstance(p_in[0], dict) and p_in[0].get("message_id") is not None:
+                    proc_ref = str(p_in[0]["message_id"])
             try:
                 os.remove(proc_path)
                 removed = True
@@ -541,13 +563,54 @@ def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
             os.replace(tmp, ev_path)
             events_written = len(valid_rows)
 
-    return {
+    mem_out = None
+    compacted = False
+    warm_handoff = False
+    warm_handoff_reason = None
+    if xm is not None and xm.is_memory_enabled():
+        mem_res = xm.record_turn(
+            state_dir, ddir,
+            user_text=user_text or "",
+            bot_text=bot_text or "",
+            events=events,
+            user_id=user_id,
+            source="wechat",
+            ref=proc_ref,
+        )
+        mem_out = mem_res.get("memory")
+        compacted = bool(mem_res.get("compacted"))
+
+        warm_info = xm.record_warm_turn(
+            state_dir,
+            chars_added=len(str(user_text or "")) + len(str(bot_text or "")),
+            pending_remaining=not pending_empty,
+        )
+        warm_handoff = bool(warm_info.get("warm_handoff"))
+        warm_handoff_reason = warm_info.get("warm_handoff_reason")
+        if warm_handoff:
+            if not compacted:
+                comp_res = xm.compact_context(state_dir, ddir, user_id=user_id, force=True)
+                compacted = bool(comp_res.get("compacted"))
+            try:
+                os.remove(os.path.join(state_dir, WARM_NAME))
+            except FileNotFoundError:
+                pass
+            xm.reset_warm_session(state_dir)
+
+    out = {
         "ok": True,
         "processing_removed": removed,
         "chatlog_lines_written": chatlog_written,
         "events_written": events_written,
         "pending_remaining": not pending_empty,
+        "compacted": compacted,
+        "warm_handoff": warm_handoff,
     }
+    if mem_out is not None:
+        out["memory"] = mem_out
+    if warm_handoff_reason:
+        out["warm_handoff_reason"] = warm_handoff_reason
+    return out
 
 
 def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
@@ -595,10 +658,22 @@ def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
                 a.get("kind") == "stuck_alert" for a in alerts
             ):
                 alerts.append(batch["stuck_alert"])
+            query_parts = []
+            for m in batch.get("msgs") or []:
+                if not isinstance(m, dict):
+                    continue
+                for key in ("text", "quoted_text", "file_name"):
+                    val = str(m.get(key) or "").strip()
+                    if val:
+                        query_parts.append(val)
+            query_text = " ".join(query_parts)[:500]
+            if xm is not None and xm.is_memory_enabled():
+                xm.reset_warm_session(state_dir, now=cur_now)
             ctx = load_cold_context(
                 state_dir, ddir,
                 chatlog_lines=chatlog_lines,
                 shared_max_age_hours=shared_max_age_hours,
+                query=query_text,
                 now=cur_now,
             )
             return {
@@ -880,9 +955,10 @@ def main(argv=None):
     sub.add_parser("touch", help="Refresh processing lease timestamp")
     sub.add_parser("recheck", help="Merge newly arrived pending msgs into processing")
 
-    p_ctx = sub.add_parser("context", help="Read cold-start chatlog & shared-context")
+    p_ctx = sub.add_parser("context", help="Read Mem0-compressed cold-start context")
     p_ctx.add_argument("--chatlog-lines", type=int, default=30)
     p_ctx.add_argument("--shared-max-age-hours", type=float, default=6.0)
+    p_ctx.add_argument("--query", default="", help="Optional search query for memory retrieval")
 
     p_send = sub.add_parser("send", help="Safe keyed send wrapper (body via stdin)")
     p_send.add_argument("--to", required=True)
@@ -903,6 +979,35 @@ def main(argv=None):
 
     p_mon = sub.add_parser("monitor-check", help="Read-only check for 1h Xiaodou Monitor")
     p_mon.add_argument("--offline", action="store_true")
+
+    p_mem = sub.add_parser("memory", help="Mem0-style compressed long-term memory CLI")
+    mem_sub = p_mem.add_subparsers(dest="mem_cmd", required=True)
+    p_ms = mem_sub.add_parser("search", help="Hybrid BM25+entity search in long-term memory")
+    p_ms.add_argument("query", nargs="?", default="")
+    p_ms.add_argument("--top-k", type=int, default=8)
+    p_ms.add_argument("--user", default="owner")
+
+    p_ma = mem_sub.add_parser("add", help="Add or consolidate a memory entry")
+    p_ma.add_argument("content")
+    p_ma.add_argument("--category", default="fact")
+    p_ma.add_argument("--op", default="", choices=["", "ADD", "UPDATE", "DELETE"])
+    p_ma.add_argument("--target-id", default="")
+    p_ma.add_argument("--user", default="owner")
+
+    p_md = mem_sub.add_parser("delete", help="Soft-delete a memory entry by ID")
+    p_md.add_argument("mem_id")
+    p_md.add_argument("--user", default=None)
+
+    p_ml = mem_sub.add_parser("list", help="List active memories")
+    p_ml.add_argument("--limit", type=int, default=20)
+    p_ml.add_argument("--user", default="owner")
+
+    p_mc = mem_sub.add_parser("compact", help="Compact chatlog and refresh rolling summary")
+    p_mc.add_argument("--force", action="store_true")
+    p_mc.add_argument("--user", default="owner")
+
+    p_mst = mem_sub.add_parser("stats", help="Show memory & compression statistics")
+    p_mst.add_argument("--user", default="owner")
 
     args = parser.parse_args(argv)
     state_dir = get_state_dir()
@@ -926,6 +1031,7 @@ def main(argv=None):
                 state_dir, ddir,
                 chatlog_lines=args.chatlog_lines,
                 shared_max_age_hours=args.shared_max_age_hours,
+                query=args.query,
             ),
             ensure_ascii=False,
         ))
@@ -980,6 +1086,45 @@ def main(argv=None):
             encoded = json.dumps(out, ensure_ascii=False)
         print(encoded)
         return 0
+    if args.cmd == "memory":
+        if xm is None:
+            print(json.dumps({"ok": False, "error": "xiaodou_memory unavailable"}))
+            return 1
+        if args.mem_cmd == "search":
+            hits = xm.search_memories(
+                state_dir, args.query, user_id=args.user, top_k=args.top_k
+            )
+            print(json.dumps({"ok": True, "count": len(hits), "results": hits},
+                             ensure_ascii=False))
+            return 0
+        if args.mem_cmd == "add":
+            op = {"content": args.content, "category": args.category}
+            if args.op:
+                op["op"] = args.op
+            if args.target_id:
+                op["target_id"] = args.target_id
+            res = xm.ingest_memory_ops(state_dir, [op], user_id=args.user, source="cli")
+            print(json.dumps({"ok": True, **res}, ensure_ascii=False))
+            return 0
+        if args.mem_cmd == "delete":
+            res = xm.delete_memory(state_dir, args.mem_id, user_id=args.user)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+        if args.mem_cmd == "list":
+            rows = xm.list_memories(state_dir, user_id=args.user, limit=args.limit)
+            print(json.dumps({"ok": True, "count": len(rows), "memories": rows},
+                             ensure_ascii=False))
+            return 0
+        if args.mem_cmd == "compact":
+            res = xm.compact_context(
+                state_dir, ddir, user_id=args.user, force=args.force
+            )
+            print(json.dumps({"ok": True, **res}, ensure_ascii=False))
+            return 0
+        if args.mem_cmd == "stats":
+            res = xm.get_memory_stats(state_dir, ddir, user_id=args.user)
+            print(json.dumps({"ok": True, **res}, ensure_ascii=False))
+            return 0
     return 2
 
 

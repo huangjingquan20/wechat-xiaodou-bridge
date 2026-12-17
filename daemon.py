@@ -448,6 +448,42 @@ LLM_HISTORY = 10  # messages per user kept as context
 DATA_DIR = os.environ.get("ILINK_DATA_DIR", "./data")
 HISTORY_FILE = os.path.join(DATA_DIR, "llm_history.json")
 _history = None  # loaded lazily from HISTORY_FILE on first use
+_memory_mod = None
+_memory_mod_loaded = False
+
+
+def _get_memory_module():
+    global _memory_mod, _memory_mod_loaded
+    if _memory_mod_loaded:
+        return _memory_mod
+    _memory_mod_loaded = True
+    try:
+        xd = os.path.join(HERE, "examples", "xiaodou")
+        if xd not in sys.path:
+            sys.path.insert(0, xd)
+        import xiaodou_memory as xm  # noqa: E402
+        _memory_mod = xm
+    except Exception:
+        _memory_mod = None
+    return _memory_mod
+
+
+def _memory_state_dir():
+    return (
+        os.environ.get("ILINK_HOOK_STATE_DIR")
+        or os.environ.get("ILINK_HOOK_STATE")
+        or DATA_DIR
+    )
+
+
+def _int_env(name, default, minimum=1):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
 
 
 def _load_history():
@@ -475,12 +511,53 @@ def _save_history():
 
 
 def llm_reply(user, text):
-    """Send one user turn to the LLM and return its reply text."""
+    """Send one user turn to the LLM with Mem0-compressed history/memory."""
     history = _load_history()
     hist = history.setdefault(user, [])
+    mem = _get_memory_module()
+    sys_prompt = LLM_SYSTEM_PROMPT
+    recent_hist = hist
+
+    if mem is not None and mem.is_memory_enabled():
+        mstate = _memory_state_dir()
+        recent_limit = _int_env("LLM_RECENT_MSGS", 6, minimum=2)
+        msg_cap = _int_env("LLM_MSG_MAX_CHARS", 600, minimum=80)
+        try:
+            if len(hist) > recent_limit and not mem.list_memories(
+                mstate, user_id=user, limit=1
+            ):
+                older = hist[:-recent_limit]
+                seed_ops = []
+                for idx in range(0, len(older), 2):
+                    u_msg = str(older[idx].get("content") or "") if idx < len(older) else ""
+                    b_msg = str(older[idx + 1].get("content") or "") if (idx + 1) < len(older) else ""
+                    seed_ops.extend(mem.extract_candidate_facts(u_msg, b_msg))
+                if seed_ops:
+                    mem.ingest_memory_ops(mstate, seed_ops, user_id=user, source="llm_seed")
+            sum_data = mem.load_summary(mstate)
+            rolling = str(sum_data.get("summary") or "").strip()
+            hits = mem.search_memories(mstate, text, user_id=user, top_k=6)
+            extra = []
+            if rolling:
+                extra.append(f"[历史摘要] {rolling}")
+            if hits:
+                mem_lines = "\n".join(f"- {h['content']}" for h in hits)
+                extra.append(f"[长期记忆]\n{mem_lines}")
+            if extra:
+                sys_prompt = LLM_SYSTEM_PROMPT + "\n\n" + "\n\n".join(extra)
+        except Exception:
+            pass
+        recent_hist = [
+            {
+                "role": m.get("role", "user"),
+                "content": str(m.get("content") or "")[:msg_cap],
+            }
+            for m in hist[-recent_limit:]
+        ]
+
     messages = (
-        [{"role": "system", "content": LLM_SYSTEM_PROMPT}]
-        + hist
+        [{"role": "system", "content": sys_prompt}]
+        + recent_hist
         + [{"role": "user", "content": text}]
     )
     req = urllib.request.Request(
@@ -505,6 +582,14 @@ def llm_reply(user, text):
     ]
     history[user] = hist[-LLM_HISTORY:]
     _save_history()
+    if mem is not None and mem.is_memory_enabled():
+        try:
+            mem.record_turn(
+                _memory_state_dir(), DATA_DIR, text, reply,
+                user_id=user, source="llm",
+            )
+        except Exception:
+            pass
     return reply
 
 

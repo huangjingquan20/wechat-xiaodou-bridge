@@ -184,11 +184,15 @@ bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 
 - 代码层已在 `ilink.py poll` 强制过滤 `owner.json` 白名单，你认领到的批次一定是主人发来的。
 - 冷启动时 `xiaodou-check.sh` 会自动完成 `claim`（生成并 `touch` 了 `state/ilink-processing.json`），同时内置 **Mem0 风格上下文压缩层** 根据主人本轮来信自动检索并严格按 `ILINK_CTX_CHAR_BUDGET=3200` 字符预算返回：
-  - `context.relevant_memories`：混合检索（BM25 + 实体匹配 + 时间重要度衰减）命中的最相关长期记忆（默认 Top 8）；
+  - `context.relevant_memories`：混合检索（BM25 + 中文同义词簇扩展 + 实体匹配 + 时间重要度衰减，带相关性硬门槛，无关查询返回 `[]` 而非硬凑记忆）命中的最相关长期记忆（默认 Top 8）；
+  - `context.pinned_profile`：仅在纯寒暄/空查询且无专门命中时附带的最多 2 条置顶档案/偏好；
   - `context.rolling_summary`：自动滚动压缩的早期历史摘要；
   - `context.recent_chatlog`：最近 `ILINK_RECENT_TURNS=6` 轮（12 行，单行裁剪上限 `240` 字）；
   - `context.shared_context`：6 小时内新鲜的跨通道共享快照（过期/缺失自动忽略，与长期记忆冲突时以长期记忆为准）；
   - `context.compression`：压缩前后字符数与压缩率统计。
+- **防误召回 & 漏检回退铁律（必须遵守）**：
+  - 绝不盲信 `relevant_memories`：看到明显不相关的条目直接忽略；若返回 `[]` 代表未通过相关性门槛，说明无需引用记忆（不要硬扯）。
+  - 如果主人明确问及过往偏好、历史决定或之前的约定，但 `relevant_memories` 为空或换了说法没查到（例如口语同义表达或词库差异），**立刻回退**：运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory list --limit 80`（活跃长期记忆严格封顶 80 条，一次列出几乎零成本），或换同义关键词再运行 `memory search`，必要时查阅 `$ILINK_DATA_DIR/chatlog.md` 核实后再答。
 - 热态循环（`NEW_MESSAGES` 之后）只需运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**；若单局热聊达到 `ILINK_WARM_MAX_TURNS=10` 轮或累计 `12000` 字符，`complete` 会返回 `warm_handoff == true`，此时遵守第 2.3 节停止继续守候以便下一轮轻装重启。
 - **长耗时续租**：如果查资料、调连接器或读大文件超过 60 秒，运行一次 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py touch` 续租（防 10 分钟超时回收引发重复处理）；超过 30 秒可顺手刷新 `python3 <REPO>/ilink.py typing <from_user_id> start`。
 
@@ -242,7 +246,7 @@ python3 <REPO>/examples/xiaodou/xiaodou_queue.py recheck
 
 ### 3.7 收尾落盘、Mem0 记忆整合与上下文自动压缩
 
-发送完成后，立即清理处理中标记、追加聊天日志；有明确新事实/修改/作废时写回 `events`（最多 3 条；可选传 `"op": "ADD"|"UPDATE"|"DELETE"` 与 `"target_id"`，否则由内置 Mem0 引擎按语义相似度自动判别 `ADD`/`UPDATE`/`NOOP` 并过滤密钥/Token/验证码）：
+发送完成后，立即清理处理中标记、追加聊天日志；有明确新事实/偏好变化/作废时写回 `events`（最多 3 条；当主人改变了偏好、住址或取消旧安排时，**优先显式传入 `"op": "UPDATE"` 或 `"DELETE"` 及对应 `"target_id"`** 避免新旧冲突，不传则由内置引擎按互斥槽位+归一化去重+时间过期策略自动判别 `ADD`/`UPDATE`/`DELETE`/`NOOP` 并过滤密钥/Token/验证码）：
 
 ```bash
 source <REPO>/examples/xiaodou/env.sh

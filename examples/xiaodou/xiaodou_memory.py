@@ -60,10 +60,40 @@ _CN_STOPWORDS = frozenset({
 })
 
 _UPDATE_CUES = (
-    "改成", "改到", "改为", "换到", "换成", "搬到", "移到", "调整为", "更新为",
-    "现在用", "改用", "不再", "取消", "其实", "实际上", "moved to", "switched to",
-    "changed to", "updated to", "instead of", "no longer",
+    "改成", "改到", "改为", "改喝", "改吃", "换到", "换成", "换了", "搬到",
+    "移到", "调整为", "更新为", "现在用", "改用", "不再", "不喝", "不吃",
+    "戒了", "停掉", "不喜欢", "取消", "其实", "实际上", "目前改", "现在是",
+    "moved to", "switched to", "changed to", "updated to", "instead of",
+    "no longer", "quit", "stopped",
 )
+
+_SYNONYM_GROUPS = (
+    ("syn:diet_restriction", ("忌口", "不吃", "过敏", "不能吃", "少放", "别放", "不要放", "戒口", "素食")),
+    ("syn:beverage", ("美式", "拿铁", "咖啡", "乌龙茶", "绿茶", "红茶", "奶茶", "饮品", "饮料", "喝什么", "喝啥", "喝咖啡")),
+    ("syn:location", ("住在", "住址", "地址", "搬到", "城市", "哪儿", "居住", "搬去", "常驻")),
+    ("syn:schedule", ("日程", "安排", "会议", "开会", "提醒", "待办", "周会", "什么时候", "几点")),
+    ("syn:pet", ("猫粮", "狗粮", "猫砂", "猫咪", "宠物", "养猫", "养狗")),
+    ("syn:work_repo", ("仓库", "代码库", "路径", "git", "github", "repo", "部署目录")),
+    ("syn:budget_report", ("周报", "汇报", "报告", "预算", "费用", "报销")),
+)
+
+_EXCLUSIVE_SLOTS = (
+    ("slot:location", re.compile(r"(?:住在|搬到|移到|迁到|搬去|住址|常驻)", re.IGNORECASE)),
+    ("slot:beverage", re.compile(r"(?:美式|拿铁|卡布奇诺|咖啡|乌龙茶|绿茶|红茶|奶茶|饮品|饮料)", re.IGNORECASE)),
+    ("slot:weekly_meeting", re.compile(r"(?:周会|项目会|例会)", re.IGNORECASE)),
+    ("slot:repo_path", re.compile(r"(?:仓库在|路径在|目录在|部署目录)", re.IGNORECASE)),
+)
+
+_RECURRING_PAT = re.compile(
+    r"(?:每天|每日|每周|每月|每年|工作日|每晚|每早|always|daily|weekly|monthly|every\s+(?:day|week|month))",
+    re.IGNORECASE,
+)
+
+_DATE_PAT = re.compile(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b")
+
+_DEDUPE_STRIP_RE = re.compile(r"[，。！？、,.!?；;：:“”\"'‘’()（）【】\[\]`\s]+")
+_DEDUPE_PREFIX_RE = re.compile(r"^(?:嗯+|哦+|好吧|好的|收到|记住|记得|其实|那个|主人|用户|我)+")
+_DEDUPE_SUFFIX_RE = re.compile(r"(?:呀|啊|呢|吧|啦|哦|了|嘛)+$")
 
 _SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
@@ -353,6 +383,68 @@ def _jaccard(set_a, set_b):
     return inter / float(len(set_a | set_b))
 
 
+def _expand_synonym_tags(text):
+    low = str(text or "").lower()
+    if not low:
+        return set()
+    return {
+        tag for tag, kws in _SYNONYM_GROUPS
+        if any(kw in low for kw in kws)
+    }
+
+
+def _detect_exclusive_slots(text):
+    s = str(text or "")
+    return {name for name, pat in _EXCLUSIVE_SLOTS if pat.search(s)}
+
+
+def _normalize_for_dedupe(text):
+    s = _DEDUPE_STRIP_RE.sub("", str(text or "").lower())
+    prev = None
+    while s and s != prev:
+        prev = s
+        s = _DEDUPE_PREFIX_RE.sub("", s)
+        s = _DEDUPE_SUFFIX_RE.sub("", s)
+    return s
+
+
+def _infer_expires_at(content, category, cur_now):
+    s = str(content or "")
+    if not s or _RECURRING_PAT.search(s):
+        return None
+    m_date = _DATE_PAT.search(s)
+    if m_date and (category == "todo" or any(k in s for k in ("开会", "截止", "提醒", "截止到", "deadline", "meeting", "到期"))):
+        try:
+            y, mo, d = int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3))
+            tz8 = timezone(timedelta(hours=8))
+            dt = datetime(y, mo, d, 23, 59, 59, tzinfo=tz8)
+            return int(dt.timestamp()) + 86400
+        except ValueError:
+            pass
+    if any(k in s for k in ("今晚", "今天", "今早", "today", "tonight")) and (category == "todo" or any(k in s for k in ("开会", "提醒", "交", "安排"))):
+        return int(cur_now) + 36 * 3600
+    if any(k in s for k in ("明早", "明天", "明晚", "tomorrow")):
+        return int(cur_now) + 60 * 3600
+    if "后天" in s:
+        return int(cur_now) + 84 * 3600
+    if "下周" in s and (category == "todo" or any(k in s for k in ("开会", "提醒", "交", "安排"))):
+        return int(cur_now) + 10 * 86400
+    return None
+
+
+def _is_active(mem, cur_now):
+    if mem.get("deleted"):
+        return False
+    exp = mem.get("expires_at")
+    if exp:
+        try:
+            if int(exp) <= int(cur_now):
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
 def _char_jaccard(text_a, text_b):
     """Character-level overlap for CJK phrases where bigrams shift on edits."""
     ca = {ch for ch in str(text_a or "").lower() if "\u4e00" <= ch <= "\u9fff" and ch not in _CN_STOPWORDS}
@@ -499,7 +591,7 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
     def _active_for_user():
         return [
             m for m in memories
-            if not m.get("deleted") and m.get("user_id") == user_id
+            if _is_active(m, cur_now) and m.get("user_id") == user_id
         ]
 
     for item in ops or []:
@@ -576,6 +668,7 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
                     target["importance"] = max(float(target.get("importance") or 0.7), imp)
                     target["entities"] = extract_entities(content)
                     target["updated_at"] = cur_now
+                    target["expires_at"] = _infer_expires_at(content, cat, cur_now)
                     target["ref"] = item_ref or target.get("ref", "")
                     store["history"].append({
                         "ts": cur_now,
@@ -591,6 +684,8 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
         c_toks = set(tokenize(content))
         c_ents = set(extract_entities(content))
         c_facets = _detect_facets(content)
+        c_slots = _detect_exclusive_slots(content)
+        c_norm = _normalize_for_dedupe(content)
         update_cue = _has_update_cue(content) or (explicit_op == "UPDATE") or (
             str(item.get("op_hint") or "").upper() == "UPDATE"
         )
@@ -600,30 +695,55 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
         best_char_sim = 0.0
         best_ent_ov = 0
         best_facet_ov = 0
+        best_slot_ov = 0
+        exact_dedupe = False
+        subsumed_by_old = False
+        enriches_old = False
+
         for m in active:
             m_content = m.get("content", "")
-            if m_content.strip().lower() == content.lower():
+            m_norm = _normalize_for_dedupe(m_content)
+            if m_content.strip().lower() == content.lower() or (
+                c_norm and m_norm and c_norm == m_norm
+            ):
                 best_mem = m
                 best_sim = 1.0
                 best_char_sim = 1.0
-                best_ent_ov = len(c_ents)
-                best_facet_ov = len(c_facets)
+                exact_dedupe = True
                 break
+            if c_norm and m_norm and len(c_norm) >= 4 and len(m_norm) >= 4:
+                if c_norm in m_norm:
+                    best_mem = m
+                    best_sim = 0.85
+                    best_char_sim = 0.85
+                    subsumed_by_old = True
+                    break
+                if m_norm in c_norm:
+                    best_mem = m
+                    best_sim = 0.75
+                    best_char_sim = 0.80
+                    enriches_old = True
+                    best_slot_ov = len(c_slots & _detect_exclusive_slots(m_content))
+                    break
+
             sim = _jaccard(c_toks, set(tokenize(m_content)))
             char_sim = _char_jaccard(content, m_content)
             ent_ov = len(c_ents & set(m.get("entities") or []))
             facet_ov = len(c_facets & _detect_facets(m_content))
+            slot_ov = len(c_slots & _detect_exclusive_slots(m_content))
             score = (
                 sim
                 + 0.25 * char_sim
                 + 0.08 * min(ent_ov, 3)
                 + 0.08 * min(facet_ov, 2)
+                + 0.45 * min(slot_ov, 1)
             )
             best_score = (
                 best_sim
                 + 0.25 * best_char_sim
                 + 0.08 * min(best_ent_ov, 3)
                 + 0.08 * min(best_facet_ov, 2)
+                + 0.45 * min(best_slot_ov, 1)
             )
             if score > best_score:
                 best_mem = m
@@ -631,8 +751,9 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
                 best_char_sim = char_sim
                 best_ent_ov = ent_ov
                 best_facet_ov = facet_ov
+                best_slot_ov = slot_ov
 
-        if best_mem is not None and best_sim >= 0.78:
+        if best_mem is not None and (exact_dedupe or subsumed_by_old or (best_sim >= 0.72 and not enriches_old)):
             best_mem["updated_at"] = cur_now
             best_mem["access_count"] = int(best_mem.get("access_count") or 1) + 1
             stats["noop"] += 1
@@ -641,7 +762,11 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
 
         should_update = False
         if best_mem is not None and explicit_op != "ADD":
-            if explicit_op == "UPDATE" and max(best_sim, best_char_sim) >= 0.25:
+            if enriches_old:
+                should_update = True
+            elif explicit_op == "UPDATE" and (best_slot_ov > 0 or max(best_sim, best_char_sim) >= 0.25):
+                should_update = True
+            elif best_slot_ov > 0 and (update_cue or best_ent_ov > 0 or max(best_sim, best_char_sim) >= 0.20):
                 should_update = True
             elif best_sim >= 0.42 and (
                 update_cue
@@ -650,7 +775,7 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
                 should_update = True
             elif (
                 update_cue
-                and best_mem.get("category") == cat
+                and (best_mem.get("category") == cat or best_slot_ov > 0)
                 and (best_facet_ov > 0 or best_ent_ov >= 1 or best_char_sim >= 0.30)
                 and max(best_sim, best_char_sim) >= 0.22
             ):
@@ -663,6 +788,7 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
             best_mem["importance"] = max(float(best_mem.get("importance") or 0.7), imp)
             best_mem["entities"] = extract_entities(content)
             best_mem["updated_at"] = cur_now
+            best_mem["expires_at"] = _infer_expires_at(content, cat, cur_now)
             best_mem["access_count"] = int(best_mem.get("access_count") or 1) + 1
             if item_ref:
                 best_mem["ref"] = item_ref
@@ -673,6 +799,26 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
                 "prev_content": prev,
                 "content": content,
             })
+            # Supersede any other older memories colliding on the same exclusive slot
+            if best_slot_ov > 0 and (update_cue or explicit_op == "UPDATE"):
+                shared_slots = c_slots & _detect_exclusive_slots(prev)
+                if shared_slots:
+                    for extra in active:
+                        if extra.get("id") == best_mem.get("id") or extra.get("deleted"):
+                            continue
+                        if _detect_exclusive_slots(extra.get("content", "")) & shared_slots:
+                            extra["deleted"] = True
+                            extra["deleted_at"] = cur_now
+                            extra["updated_at"] = cur_now
+                            extra["superseded_by"] = best_mem["id"]
+                            extra["entities"] = []
+                            store["history"].append({
+                                "ts": cur_now,
+                                "op": "DELETE",
+                                "id": extra["id"],
+                                "content": extra.get("content", ""),
+                                "reason": "superseded",
+                            })
             stats["updated"] += 1
             stats["ops"].append({"op": "UPDATE", "id": best_mem["id"]})
             continue
@@ -691,6 +837,7 @@ def _ingest_locked(store, ops, user_id="owner", source="wechat", ref="", now=Non
             "ref": item_ref,
             "created_at": cur_now,
             "updated_at": cur_now,
+            "expires_at": _infer_expires_at(content, cat, cur_now),
             "access_count": 1,
             "deleted": False,
         }
@@ -750,12 +897,14 @@ def delete_memory(state_dir, mem_id, user_id=None, now=None):
     return {"ok": False, "deleted": False, "id": mem_id, "reason": "not_found"}
 
 
-def list_memories(state_dir, user_id="owner", limit=20, include_deleted=False):
+def list_memories(state_dir, user_id="owner", limit=20, include_deleted=False,
+                  now=None):
+    cur_now = int(time.time()) if now is None else int(now)
     with memory_lock(state_dir):
-        store = _load_store_locked(state_dir)
+        store = _load_store_locked(state_dir, now=cur_now)
     rows = [
         m for m in store.get("memories", [])
-        if (include_deleted or not m.get("deleted"))
+        if (include_deleted or _is_active(m, cur_now))
         and (not user_id or m.get("user_id") == user_id)
     ]
     rows.sort(
@@ -775,7 +924,9 @@ def _recency_importance(mem, cur_now):
 
 def _score_memories_bm25(active, query, cur_now):
     q_tokens = tokenize(query)
+    q_set = set(q_tokens)
     q_ents = set(extract_entities(query))
+    q_syns = _expand_synonym_tags(query)
     if not active:
         return []
 
@@ -794,49 +945,69 @@ def _score_memories_bm25(active, query, cur_now):
     k1 = 1.5
     b = 0.75
 
-    raw_bm25 = []
-    ent_scores = []
+    scored = []
     for m, toks in zip(active, doc_tokens):
         tf = Counter(toks)
         dl = max(1, len(toks))
         bm25 = 0.0
-        for qt in set(q_tokens):
+        matched_terms = 0
+        for qt in q_set:
             if qt not in tf:
                 continue
+            matched_terms += 1
             f_qt = tf[qt]
             idf = math.log((n_docs - df[qt] + 0.5) / (df[qt] + 0.5) + 1.0)
             bm25 += idf * (f_qt * (k1 + 1.0)) / (f_qt + k1 * (1.0 - b + b * dl / avgdl))
-        raw_bm25.append(bm25)
 
+        coverage = (matched_terms / float(len(q_set))) if q_set else 0.0
         m_ents = set(m.get("entities") or [])
-        if q_ents and m_ents:
-            ent_scores.append(len(q_ents & m_ents) / float(len(q_ents)))
-        else:
-            ent_scores.append(0.0)
+        ent_score = (len(q_ents & m_ents) / float(len(q_ents))) if (q_ents and m_ents) else 0.0
+        m_syns = _expand_synonym_tags(m.get("content", ""))
+        syn_hits = len(q_syns & m_syns)
 
-    max_bm25 = max(raw_bm25) if raw_bm25 else 0.0
-    scored = []
-    for m, rb, es in zip(active, raw_bm25, ent_scores):
-        if rb <= 0.0 and es <= 0.0:
+        # Strict precision gate: reject zero or weak incidental matches so
+        # unrelated queries (e.g. "量子计算机") never hallucinate high scores.
+        passes_gate = (
+            ent_score >= 0.30
+            or syn_hits >= 1
+            or (
+                bm25 > 0.0
+                and (
+                    matched_terms >= 2
+                    or coverage >= 0.50
+                    or (bm25 >= 0.65 and coverage >= 0.25)
+                )
+            )
+        )
+        if not passes_gate:
             continue
-        bm_norm = (rb / max_bm25) if max_bm25 > 0.0 else 0.0
+
+        bm_sat = (bm25 / (bm25 + 1.5)) if bm25 > 0.0 else 0.0
+        lex_score = (0.65 * bm_sat + 0.35 * coverage) if matched_terms > 0 else 0.0
+        sem_signal = max(ent_score, 0.72 if syn_hits >= 1 else 0.0)
         rec_imp = _recency_importance(m, cur_now)
-        total = 0.55 * bm_norm + 0.30 * es + 0.15 * rec_imp
-        scored.append((total, rb, m))
+        total = 0.55 * lex_score + 0.30 * sem_signal + 0.15 * rec_imp
+        if total < 0.22:
+            continue
+        scored.append((total, bm25, m))
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return scored
 
 
 def search_memories(state_dir, query, user_id="owner", top_k=None, now=None):
-    """Multi-signal hybrid search (BM25 + entity overlap + recency/importance)."""
+    """Precision-gated hybrid search (BM25 + CN synonyms + entity + recency).
+
+    Non-empty queries with no relevant hits return `[]` instead of fabricating
+    high-scoring unrelated results.
+    """
     cur_now = int(time.time()) if now is None else int(now)
     k = get_memory_top_k() if top_k is None else max(1, int(top_k))
     with memory_lock(state_dir):
         store = _load_store_locked(state_dir, now=cur_now)
     active = [
         m for m in store.get("memories", [])
-        if not m.get("deleted") and (not user_id or m.get("user_id") == user_id)
+        if _is_active(m, cur_now) and (not user_id or m.get("user_id") == user_id)
     ]
     if not active:
         return []
@@ -856,15 +1027,13 @@ def search_memories(state_dir, query, user_id="owner", top_k=None, now=None):
                 "updated_at": m.get("updated_at", 0),
                 "match_type": "hybrid",
             })
-
-    if not results:
+    else:
         ranked = sorted(
             active,
             key=lambda m: (_recency_importance(m, cur_now), int(m.get("updated_at") or 0)),
             reverse=True,
         )
-        fallback_cap = min(k, 3 if q_clean else k)
-        for m in ranked[:fallback_cap]:
+        for m in ranked[:k]:
             results.append({
                 "id": m["id"],
                 "content": m["content"],
@@ -873,7 +1042,7 @@ def search_memories(state_dir, query, user_id="owner", top_k=None, now=None):
                 "entities": m.get("entities", []),
                 "score": round(_recency_importance(m, cur_now), 4),
                 "updated_at": m.get("updated_at", 0),
-                "match_type": "fallback",
+                "match_type": "listing",
             })
 
     if get_memory_engine() == "mem0" and q_clean:
@@ -920,9 +1089,26 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
     uncompacted = chatlog_lines[cursor:older_end]
     uncompacted_chars = sum(len(x) for x in uncompacted)
 
+    # Sweep expired time-sensitive entries cleanly before checking thresholds.
+    pruned = 0
+    for m in store["memories"]:
+        if not m.get("deleted") and m.get("user_id") == user_id and not _is_active(m, cur_now):
+            m["deleted"] = True
+            m["expired"] = True
+            m["deleted_at"] = cur_now
+            m["updated_at"] = cur_now
+            m["entities"] = []
+            store["history"].append({
+                "ts": cur_now,
+                "op": "EXPIRE",
+                "id": m["id"],
+                "content": m.get("content", ""),
+            })
+            pruned += 1
+
     active = [
         m for m in store["memories"]
-        if not m.get("deleted") and m.get("user_id") == user_id
+        if _is_active(m, cur_now) and m.get("user_id") == user_id
     ]
     turns_since = int(summary_state.get("turns_since_compact") or 0)
 
@@ -943,6 +1129,7 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
             "active_memories": len(active),
             "turns_since_compact": turns_since,
             "uncompacted_chars": uncompacted_chars,
+            "expired_archived": pruned,
         }
 
     # 1. Extract facts from uncompacted chatlog lines
@@ -957,10 +1144,9 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
         _ingest_locked(store, ops, user_id=user_id, source="compaction", now=cur_now)
 
     # 2. Dedupe near-identical active memories and enforce cap
-    pruned = 0
     active = [
         m for m in store["memories"]
-        if not m.get("deleted") and m.get("user_id") == user_id
+        if _is_active(m, cur_now) and m.get("user_id") == user_id
     ]
     max_active = get_memory_max_active()
     if len(active) > max_active:
@@ -1004,7 +1190,7 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
     # 3. Rebuild bounded rolling summary (<= 800 chars)
     active_after = [
         m for m in store["memories"]
-        if not m.get("deleted") and m.get("user_id") == user_id
+        if _is_active(m, cur_now) and m.get("user_id") == user_id
     ]
     active_after.sort(
         key=lambda m: (float(m.get("importance") or 0.7), int(m.get("updated_at") or 0)),
@@ -1146,10 +1332,11 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
         sum_path = os.path.join(state_dir, MEMORY_SUMMARY_NAME)
         summary_state, _ = _read_json_or_quarantine(sum_path, _default_summary())
 
-    active_count = sum(
-        1 for m in store.get("memories", [])
-        if not m.get("deleted") and m.get("user_id") == user_id
-    )
+    active_mems = [
+        m for m in store.get("memories", [])
+        if _is_active(m, cur_now) and m.get("user_id") == user_id
+    ]
+    active_count = len(active_mems)
     rolling_summary = str(summary_state.get("summary") or "")
     mem_hits = search_memories(state_dir, query, user_id=user_id, top_k=k, now=cur_now)
     relevant_memories = [
@@ -1161,18 +1348,36 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
         }
         for m in mem_hits
     ]
+    pinned_profile = []
+    q_stripped = str(query or "").strip()
+    if not relevant_memories and (not q_stripped or q_stripped.lower() in _GREETING_ONLY):
+        prof = [
+            m for m in active_mems
+            if m.get("category") in ("profile", "preference", "decision")
+        ]
+        prof.sort(
+            key=lambda m: (float(m.get("importance") or 0.7), int(m.get("updated_at") or 0)),
+            reverse=True,
+        )
+        pinned_profile = [
+            {"id": m["id"], "content": m["content"], "category": m.get("category", "profile")}
+            for m in prof[:2]
+        ]
 
     def _total_chars():
         return (
             len(shared_text or "")
             + len(rolling_summary)
             + sum(len(m["content"]) for m in relevant_memories)
+            + sum(len(m["content"]) for m in pinned_profile)
             + sum(len(ln) for ln in recent_chatlog)
         )
 
     # Enforce strict character budget cleanly while keeping core recent context.
     while _total_chars() > budget:
-        if len(relevant_memories) > 2:
+        if pinned_profile:
+            pinned_profile.pop()
+        elif len(relevant_memories) > 2:
             relevant_memories.pop()
         elif len(recent_chatlog) > 2:
             recent_chatlog.pop(0)
@@ -1199,6 +1404,7 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
         "shared_context": shared_text,
         "rolling_summary": rolling_summary,
         "relevant_memories": relevant_memories,
+        "pinned_profile": pinned_profile,
         "compression": {
             "enabled": True,
             "engine": get_memory_engine(),
@@ -1313,10 +1519,11 @@ def get_memory_stats(state_dir, ddir, user_id="owner"):
             warm_path, {"started_at": 0, "turns": 0, "chars": 0}
         )
 
+    cur_now = int(time.time())
     mems = store.get("memories", [])
     active = [
         m for m in mems
-        if not m.get("deleted") and (not user_id or m.get("user_id") == user_id)
+        if _is_active(m, cur_now) and (not user_id or m.get("user_id") == user_id)
     ]
     deleted_cnt = sum(1 for m in mems if m.get("deleted"))
     chatlog_lines = 0

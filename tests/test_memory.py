@@ -127,10 +127,12 @@ class Mem0CoreTest(unittest.TestCase):
         hits_ent = xm.search_memories(self.state, "看下 /home/user/logs/app.log", now=2010)
         self.assertIn("/home/user/logs/app.log", hits_ent[0]["content"])
 
-        # Short greeting query should fall back cleanly to top active memories
-        hits_fb = xm.search_memories(self.state, "在吗", now=2010)
-        self.assertGreaterEqual(len(hits_fb), 1)
-        self.assertEqual(hits_fb[0]["match_type"], "fallback")
+        # Short greeting query must NOT fabricate relevant_memories hits;
+        # build_compressed_context puts them cleanly in pinned_profile instead.
+        self.assertEqual(xm.search_memories(self.state, "在吗", now=2010), [])
+        ctx_greet = xm.build_compressed_context(self.state, self.data, query="在吗", now=2010)
+        self.assertEqual(ctx_greet["relevant_memories"], [])
+        self.assertGreaterEqual(len(ctx_greet["pinned_profile"]), 1)
 
     def test_auto_extraction_legacy_migration_and_corrupt_recovery(self):
         # Legacy memory-events.jsonl should auto-migrate once when store is missing
@@ -193,6 +195,106 @@ class Mem0CoreTest(unittest.TestCase):
             hits = xm.search_memories(self.state, "乌龙茶", now=5010)
         self.assertEqual(len(hits), 1)
         self.assertIn("乌龙茶", hits[0]["content"])
+
+    def test_irrelevant_query_returns_empty(self):
+        xm.ingest_memory_ops(
+            self.state,
+            [
+                {"content": "猫粮买渴望鸡肉味，每月15号囤货", "category": "preference"},
+                {"content": "每周五下午4点在腾讯会议开项目周会", "category": "decision"},
+                {"content": "主人住在北京市朝阳区，喜欢美式咖啡", "category": "profile"},
+            ],
+            now=6000,
+        )
+        # Completely unrelated topic must return [] (no bogus 3-item fallback)
+        self.assertEqual(xm.search_memories(self.state, "量子计算机的工作原理是什么", now=6010), [])
+        # Single weak incidental stopword/token overlap must also be rejected
+        self.assertEqual(xm.search_memories(self.state, "量子计算机项目研究前景", now=6010), [])
+
+    def test_cross_category_preference_overwrite_and_supersede(self):
+        r1 = xm.ingest_memory_ops(
+            self.state,
+            [{"content": "我喜欢喝美式咖啡", "category": "preference"}],
+            now=7000,
+        )
+        self.assertEqual(r1["added"], 1)
+        # Later explicit switch arrived under a different category ("fact") -> still overwrites!
+        r2 = xm.ingest_memory_ops(
+            self.state,
+            [{"content": "我现在改喝拿铁了", "category": "fact"}],
+            now=7010,
+        )
+        self.assertEqual(r2["updated"], 1)
+        rows = xm.list_memories(self.state, now=7020)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("拿铁", rows[0]["content"])
+        self.assertNotIn("美式", rows[0]["content"])
+        # Searching coffee/drinks returns ONLY the updated fact ("拿铁"), never stale "美式咖啡"
+        coffee_hits = xm.search_memories(self.state, "平时喝什么咖啡", now=7020)
+        self.assertEqual(len(coffee_hits), 1)
+        self.assertIn("拿铁", coffee_hits[0]["content"])
+        self.assertNotIn("美式", coffee_hits[0]["content"])
+
+    def test_time_sensitive_memory_auto_expires_while_recurring_persists(self):
+        t0 = 1765960000
+        xm.ingest_memory_ops(
+            self.state,
+            [
+                {"content": "提醒我明天早上8点开产品评审会", "category": "todo"},
+                {"content": "每周五下午4点固定开项目周会", "category": "decision"},
+            ],
+            now=t0,
+        )
+        # Within 24h both are active & searchable
+        self.assertEqual(len(xm.search_memories(self.state, "产品评审会", now=t0 + 3600)), 1)
+        # 5 days later, one-off "明天" todo has auto-expired; recurring weekly rule stays
+        later = t0 + 5 * 86400
+        self.assertEqual(xm.search_memories(self.state, "产品评审会", now=later), [])
+        self.assertEqual(len(xm.search_memories(self.state, "项目周会", now=later)), 1)
+
+        comp = xm.compact_context(self.state, self.data, force=True, now=later)
+        self.assertGreaterEqual(comp["pruned"], 1)
+
+    def test_normalized_dedupe_and_enrichment_update(self):
+        r1 = xm.ingest_memory_ops(
+            self.state,
+            [{"content": "我喜欢喝美式咖啡", "category": "preference"}],
+            now=8000,
+        )
+        self.assertEqual(r1["added"], 1)
+        # Rephrased with modal particles/pronouns -> normalized dedupe -> NOOP
+        r2 = xm.ingest_memory_ops(
+            self.state,
+            [{"content": "嗯，主人喜欢喝美式咖啡呀！", "category": "preference"}],
+            now=8010,
+        )
+        self.assertEqual(r2["noop"], 1)
+        self.assertEqual(r2["added"], 0)
+
+        # Strictly enriched version of same fact -> UPDATE in place (still 1 memory)
+        r3 = xm.ingest_memory_ops(
+            self.state,
+            [{"content": "我喜欢喝美式咖啡，不要加糖", "category": "preference"}],
+            now=8020,
+        )
+        self.assertEqual(r3["updated"], 1)
+        rows = xm.list_memories(self.state, now=8030)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("不要加糖", rows[0]["content"])
+
+    def test_chinese_synonym_recall_without_exact_word_overlap(self):
+        xm.ingest_memory_ops(
+            self.state,
+            [
+                {"content": "主人不吃香菜和葱", "category": "preference"},
+                {"content": "服务器日志目录在 /home/user/logs/app.log", "category": "fact"},
+            ],
+            now=9000,
+        )
+        # Query uses "忌口" while memory uses "不吃香菜和葱" -> synonym cluster matches!
+        hits = xm.search_memories(self.state, "晚饭点菜有什么忌口", now=9010)
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertIn("香菜", hits[0]["content"])
 
 
 class QueueAndWarmHandoffIntegrationTest(unittest.TestCase):

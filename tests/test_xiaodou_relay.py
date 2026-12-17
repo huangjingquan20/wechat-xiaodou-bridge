@@ -39,31 +39,21 @@ class RelayTests(unittest.TestCase):
         daemon.enqueue_pending_msgs(self.s, self.d, [
             dict(from_user_id=uid, message_id=mid, text=uid, context_token=uid + mid)])
 
-    def test_reply_at_49_minutes_and_relay(self):
+    def test_warm_wait_ignores_stale_session_and_claims_immediately(self):
         now = int(time.time())
-        warm.renew(self.s, "A", now=now-2940)
-        data = warm.read(self.marker)
-        data["heartbeat"] = now
-        self.marker.write_text(json.dumps(data))
-        old = warm.renew(self.s, "A", now=now)
-        self.assertEqual(warm.read(self.marker)["until"], now+3000)
-        result = subprocess.run([sys.executable, str(XD / "xiaodou_queue.py"),
-                                 "check", "--wait", "1", "--auto-claim"],
-                                capture_output=True, text=True, check=True, timeout=5)
-        action = json.loads(result.stdout)
-        self.assertEqual(action["action"], "relay")
-        token = action["warm_session"]
-        self.assertNotEqual(token, old)
-        self.assertEqual(warm.read(self.marker)["until"], now+3000)
-        self.assertEqual(warm.wait(self.s, True, old), "TOTAL_CAP")
+        warm.renew(self.s, "A", now=now - 2940)
+        warm.renew(self.s, "A", now=now)
+        self.assertEqual(warm.read(self.marker)["until"], now + 3000)
         self.add("A")
-        self.assertEqual(warm.wait(self.s, True, token), "NEW_MESSAGES")
-        self.assertFalse(q.claim_pending(self.s, self.d, session=old)["claimed"])
-        batch = q.claim_pending(self.s, self.d, session=token)
-        self.assertIn("context", batch)
+        # Legacy --session flags must never cause TOTAL_CAP or block claim.
+        self.assertEqual(warm.wait(self.s, True, "stale-session-id"), "NEW_MESSAGES")
+        batch = q.claim_pending(self.s, self.d, session="stale-session-id")
+        self.assertTrue(batch["claimed"])
         self.assertEqual(batch["from_user_id"], "A")
+        # relay=True is disabled and never hijacks a cold check.
+        self.assertIsNone(warm.renew(self.s, "A", relay=True, now=now + 2000))
 
-    def test_fifty_minute_clock_with_relay_and_hard_call_limit(self):
+    def test_fifty_minute_clock_and_hard_call_limit(self):
         clock = [100000]
         def advance(n):
             clock[0] += n
@@ -72,34 +62,47 @@ class RelayTests(unittest.TestCase):
                 patch.object(time, "monotonic", lambda: clock[0]), \
                 patch.object(time, "sleep", advance), \
                 patch.dict(os.environ, ILINK_WARM_CALL_CAP="200"):
-            token = warm.renew(self.s, "A")
+            warm.renew(self.s, "A")
             for i in range(15):
-                if i == 9:
-                    token = warm.renew(self.s, relay=True)
-                    self.assertTrue(token)
-                output = warm.wait(self.s, i != 0, token)
+                output = warm.wait(self.s, i != 0, "ignored-session")
                 self.assertEqual(output, "CONTINUE_WAIT" if i < 14 else "IDLE_TIMEOUT")
                 self.assertEqual(clock[0], 100000 + (i + 1) * 200)
             self.assertFalse(self.marker.exists())
             with patch.dict(os.environ, ILINK_WARM_CALL_CAP="999"):
-                token = warm.renew(self.s, "A")
-                self.assertEqual(warm.wait(self.s, False, token), "CONTINUE_WAIT")
+                warm.renew(self.s, "A")
+                self.assertEqual(warm.wait(self.s, False), "CONTINUE_WAIT")
                 self.assertEqual(clock[0], 103240)
 
-    def test_stale_marker_recovery_and_adaptive_idle(self):
+    def test_stale_marker_recovery_and_complete_leaves_no_phantom_warm_file(self):
         now = int(time.time())
-        warm.renew(self.s, "A", now=now-7000)
+        warm.renew(self.s, "A", now=now - 7000)
         self.add("A")
         result = q._check_once(self.s, self.d, auto_claim=True)
         self.assertEqual(result["action"], "work")
         self.assertFalse(self.marker.exists())
+        comp = q.complete_processing(self.s, self.d, user_text="你好", bot_text="在呢")
+        self.assertTrue(comp["processing_removed"])
+        # complete_processing must not leave a phantom ilink-warm.json behind.
+        self.assertFalse(self.marker.exists())
         with patch.dict(os.environ, ILINK_WARM_ADAPTIVE="1"):
-            q.complete_processing(self.s, self.d)
+            warm.renew(self.s, "A")
             self.assertEqual(warm.read(self.marker)["idle"], 900)
             warm.renew(self.s, "A")
             self.assertEqual(warm.read(self.marker)["idle"], 3000)
 
-    def test_sender_scope_and_same_message_id(self):
+    def test_send_allows_flexibly_and_isolates_senders(self):
+        # Empty / --flag bodies are still rejected before hitting ilink.py.
+        self.assertEqual(q.main(["send", "--to", "A", "--ctx", "c1", "--key", "1",
+                                 "--text=--oops"]), 2)
+        self.assertEqual(q.main(["send", "--to", "A", "--ctx", "c1", "--key", "1",
+                                 "--text=   "]), 2)
+        # Missing processing file or different context token must NOT be blocked by cmd_send.
+        with patch.object(q.subprocess, "run") as send:
+            send.return_value = subprocess.CompletedProcess([], 0, "SEND_OK\n", "")
+            self.assertEqual(q.main(["send", "--to", "A", "--ctx", "manual-ctx", "--key", "1",
+                                     "--text", "hello"]), 0)
+            send.assert_called_once()
+
         self.add("A")
         self.add("B")
         a = q.claim_pending(self.s, self.d)
@@ -108,10 +111,10 @@ class RelayTests(unittest.TestCase):
         self.add("A", "2")
         self.assertEqual(q.recheck_and_merge(self.s, self.d)["latest_context_token"], "A2")
         with patch.object(q.subprocess, "run") as send:
-            for uid, ctx in [("A", "A1"), ("B", "B1")]:
-                self.assertEqual(q.main(["send", "--to", uid, "--ctx", ctx, "--key", "1",
-                                         "--text", "reply"]), 2)
-            send.assert_not_called()
+            send.return_value = subprocess.CompletedProcess([], 0, "SEND_OK\n", "")
+            self.assertEqual(q.main(["send", "--to", "A", "--ctx", "A1", "--key", "1",
+                                     "--text", "reply"]), 0)
+            send.assert_called_once()
         result = q.complete_processing(self.s, self.d, user_text="我喜欢喝绿茶")
         self.assertTrue(result["warm_handoff"])
         b = q._check_once(self.s, self.d, auto_claim=True)

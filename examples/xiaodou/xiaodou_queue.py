@@ -460,6 +460,7 @@ def _save_remaining(path, rest):
 
 def claim_pending(state_dir, ddir, now=None, cold=False, session=None):
     """Atomically move pending -> processing under queue lock and touch lease."""
+    del session  # accepted for CLI compatibility; no brittle session-token fencing
     if now is None:
         now = int(time.time())
     recover_stale_processing(state_dir, ddir, now=now)
@@ -472,15 +473,6 @@ def claim_pending(state_dir, ddir, now=None, cold=False, session=None):
         msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
         if not msgs:
             return {"claimed": False, "reason": "empty"}
-        relay = False
-        if session:
-            import xiaodou_warm as warm
-            marker = warm.read(os.path.join(state_dir, WARM_NAME))
-            if marker.get("session") != session:
-                return {"claimed": False, "reason": "session_changed"}
-            if marker.get("sender") and marker["sender"] != msgs[0].get("from_user_id"):
-                return {"claimed": False, "reason": "other_sender"}
-            relay = not marker.get("sender")
         if cold:
             if warm_alive(state_dir, now):
                 return {"claimed": False, "reason": "warm_worker_active"}
@@ -495,11 +487,6 @@ def claim_pending(state_dir, ddir, now=None, cold=False, session=None):
         _save_remaining(pending_path, rest)
 
     batch = _summarize_batch(msgs)
-    if relay:
-        mem_dir, chat_dir = _sender_dirs(state_dir, ddir, batch["from_user_id"])
-        if xm and xm.is_memory_enabled():
-            xm.reset_warm_session(mem_dir)
-        batch["context"] = load_cold_context(mem_dir, chat_dir, query=_batch_query(msgs))
     batch["claimed"] = True
     stuck_alerts = [
         a for a in _collect_due_alerts(ddir, has_pending=True, now=now, consume=True)
@@ -659,10 +646,10 @@ def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
                 compacted = bool(comp_res.get("compacted"))
             xm.reset_warm_session(state_dir)
 
-    session = None
     with queue_lock(queue_dir):
         if removed:
-            os.remove(proc_path)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(proc_path)
         pending, _ = _read_queue_strict(pending_path, quarantine=False)
         pending_empty = not pending
         if sender and pending and pending[0].get("from_user_id") not in (None, sender):
@@ -670,17 +657,9 @@ def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
         if warm_handoff:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(os.path.join(queue_dir, WARM_NAME))
-        elif removed and sender:
-            try:
-                import xiaodou_warm as warm
-            except ImportError:
-                pass
-            else:
-                session = warm.renew(queue_dir, sender)
 
     out = {
         "ok": True,
-        "warm_session": session,
         "processing_removed": removed,
         "chatlog_lines_written": chatlog_written,
         "events_written": events_written,
@@ -803,17 +782,6 @@ def cmd_check(args):
     state_dir = get_state_dir()
     ddir = get_data_dir()
     wait_secs = max(0, int(args.wait))
-    if wait_secs and args.auto_claim:
-        try:
-            import xiaodou_warm as warm
-        except ImportError:
-            pass
-        else:
-            with queue_lock(state_dir):
-                session = warm.renew(state_dir, relay=True)
-            if session:
-                print(json.dumps({"action": "relay", "warm_session": session}))
-                return 0
 
     res = _check_once(
         state_dir, ddir,
@@ -855,7 +823,7 @@ def cmd_check(args):
                 res["waited_secs"] = round(time.monotonic() - start, 2)
                 print(json.dumps(res, ensure_ascii=False))
                 return 0
-            time.sleep(min(1.0, remaining))
+            time.sleep(min(0.5, remaining))
     finally:
         try:
             if fcntl is not None:
@@ -1041,12 +1009,6 @@ def cmd_send(args):
     env = dict(os.environ)
     env["ILINK_DATA_DIR"] = get_data_dir()
     env["ILINK_HOOK_STATE_DIR"] = get_state_dir()
-    active, _ = _read_queue_strict(os.path.join(get_state_dir(), PROCESSING_NAME), quarantine=False)
-    batch = _summarize_batch(active)
-    if (not active or any(m.get("from_user_id") != args.to for m in active)
-            or (batch["latest_context_token"] and args.ctx != batch["latest_context_token"])):
-        print("SEND_REJECTED: sender or context mismatch", file=sys.stderr)
-        return 2
     scope, _ = _sender_dirs(get_state_dir(), get_data_dir(), args.to)
     key = args.key if scope == get_state_dir() else os.path.basename(scope) + ":" + args.key
     cmd = [

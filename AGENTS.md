@@ -106,42 +106,43 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
     1. 立即执行 `bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait` 一步原子认领并加载冷启动上下文；
     2. 若输出 `action == "work"`，按第 3 节「单批消息处理契约」完成思考、发前 `recheck`、幂等发送与 `complete` 落盘；
     3. 若 `complete` 输出 `warm_handoff == true`，**不要再运行 `xiaodou-warm-wait.sh`**，直接安静结束本轮（系统已完成摘要压缩并清理热态会话，下次收信会以精简上下文全新冷启动）；否则进入 **50 分钟分段热态守候**：
-       - 用 complete 返回的 warm_session 作为 <SID>，运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --session <SID>`；
-       - 若输出 `NEW_MESSAGES`：调 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim --session <SID>` 认领下一批回复并 `complete`，然后用最新 warm_session 重跑 `xiaodou-warm-wait.sh --session <SID>` 重置 50 分钟倒计时；
-       - 若输出 `CONTINUE_WAIT`：说明当前 200 秒安全段到点、但 50 分钟热态窗口还没结束，立即运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue --session <SID>` 无缝续接；
+       - 运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh`；
+       - 若输出 `NEW_MESSAGES`：调 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim` 认领下一批回复并 `complete`，然后重新运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh` 重置 50 分钟倒计时；
+       - 若输出 `CONTINUE_WAIT`：说明当前 200 秒安全段到点、但 50 分钟热态窗口还没结束，立即运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue` 无缝续接；
        - 若输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP`：安静结束本轮。
   - 若包含 `token_expired`：在主聊天提醒主人微信登录态已过期，按第 1 步跑 `xiaodou-onboard.sh start --force` 发新二维码给主人重扫。
   - 若包含 `pending_corrupt` 或 `send_ledger_corrupt`：在主聊天如实向主人报告文件路径以便排查。
 
-### 2.3 白天极速提速：错峰 1 小时接力 Cron 组（冷启动 ~10–30 秒 + 50 分钟热态）
+### 2.3 必配：白天错峰 1 小时接力 Cron 组（决定回复速度与防容器休眠，不可跳过）
+
+> **重要警告**：绝对不能只配 1 条 Monitor 就结束！如果跳过本节错峰 Cron，不仅平时发微信要干等最多 1 小时才回复，而且云电脑容器长时间无定时任务唤醒还会回收常驻 `daemon.py` 进程，导致直接收不到消息。
 
 利用「**每条 Cron 自身间隔严格等于 1 小时（完全合规） + 前台安全接力守候 240 秒（`< 300s` Bash 上限）**」的接力机制，在不违反 `minExecInterval=3600` 的前提下覆盖白天时段：
 
 - **小时段选择（先试建 1 条确认回执里的 `timezone`）**：
   - 回执 `timezone` 为 `Asia/Shanghai` → 小时段写 **`0,7-23`**（覆盖北京时间 `07:00–01:00`；若之前已用 `0-16,23` 建过请修改为 `0,7-23`）；
   - 回执 `timezone` 为 `UTC` → 小时段写 `0-16,23`。
-- **分 3 批渐进创建最多 12 条错峰 1 小时 Cron（遇配额上限即停、绝不报错失败）**：
-  1. **第 1 批（4 条，每 15 分钟一班）**：分钟 `0`、`15`、`30`、`45`（例如 `0 0,7-23 * * *`、`15 0,7-23 * * *`、`30 0,7-23 * * *`、`45 0,7-23 * * *`）；
+- **分 3 批必建至少 4 条、最多 12 条错峰 1 小时 Cron（遇配额上限即停、绝不报错失败）**：
+  1. **第 1 批（必建 4 条，每 15 分钟一班）**：分钟 `0`、`15`、`30`、`45`（例如 `0 0,7-23 * * *`、`15 0,7-23 * * *`、`30 0,7-23 * * *`、`45 0,7-23 * * *`）；
   2. **第 2 批（加至 8 条）**：分钟 `5`、`20`、`35`、`50`；
   3. **第 3 批（加至 12 条，每 5 分钟接力，配合 240 秒接力守候覆盖每小时 ~80% 时段实现 10–30 秒冷启动）**：分钟 `10`、`25`、`40`、`55`。
-  > 如平台对 Active Cron 条数设限导致某批报错，**保留前面已建好的均匀分布条数即可**（4 条/8 条/12 条均为完美均匀分布），绝不把触及配额上限视为部署失败。
+  > 如平台对 Active Cron 条数设限导致某批报错，**保留前面已建好的均匀分布条数即可**（至少保底完成第 1 批 4 条；4 条/8 条/12 条均为完美均匀分布），绝不把触及配额上限视为部署失败。
 
 - **错峰 Cron 执行提示词（原样配置，替换 `<REPO>`）**：
 
 ```text
 执行微信消息桥接接力巡检与回复（路径 <REPO>）：
 1. 立即运行：bash <REPO>/examples/xiaodou/xiaodou-check.sh
-   （自动保活收信进程；若已有热态 Worker 或其他接力 Cron 在守候则毫秒级返回 no_work；空闲时在前台安全守候最多 240 秒，期间收到微信 1 秒内原子认领并返回批量消息与冷启动上下文。）
+   （自动保活收信进程；若已有热态 Worker 或其他接力 Cron 在守候则毫秒级返回 no_work；空闲时在前台安全守候最多 240 秒，期间收到微信 0.5 秒内原子认领并返回批量消息与冷启动上下文。）
 2. 解析输出的 JSON：
-   - 若 action == "relay"：将返回的 warm_session 作为 <SID>，直接进入第 3 步守候。接手后首次 claim 会附带 context，以该上下文处理。任何 claim 返回 claimed=false 都立即安静退出。
    - 若 action == "no_work"：立刻安静结束本轮，不要发任何多余消息或调用其他工具。
    - 若 action == "alert"：按 <REPO>/AGENTS.md 第 3.8 节告警条款，用一句话在主聊天汇报（如 token 过期提醒重新扫码），然后结束本轮。
    - 若 action == "work"：按 <REPO>/AGENTS.md 第 3 节「单批消息处理契约」完成思考、发前 recheck、幂等发送与 complete 落盘。
 3. 检查 `complete` 输出的 JSON：
    - 若 `warm_handoff == true`：跳过热态守候，直接安静结束本轮（上下文已自动压缩落盘，下一条微信将轻装冷启动）。
-   - 否则用最新 warm_session 作为 <SID>，运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --session <SID>：
-     - 输出 NEW_MESSAGES：运行 python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim --session <SID> 认领下一批（接力首次使用返回的 context，其余无需重读），回复并 complete；若此时返回 warm_handoff == true 则安静结束本轮，否则用最新 warm_session 重新运行 xiaodou-warm-wait.sh --session <SID> 重置 50 分钟倒计时；
-     - 输出 CONTINUE_WAIT：运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue --session <SID> 续接当前 50 分钟守候；
+   - 否则运行：bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh
+     - 输出 NEW_MESSAGES：运行 python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim 认领下一批（无需重读记忆和上下文），回复并 complete；若此时返回 warm_handoff == true 则安静结束本轮，否则重新运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh 重置 50 分钟倒计时；
+     - 输出 CONTINUE_WAIT：运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue 续接当前 50 分钟守候；
      - 输出 IDLE_TIMEOUT 或 TOTAL_CAP：安静结束本轮。
 ```
 
@@ -168,14 +169,15 @@ source <REPO>/examples/xiaodou/env.sh && python3 <REPO>/ilink.py rotate-chatlog 
 
 ### 2.6 上线自检并立即清理已入队消息
 
-部署完第 2.1–2.3 步后，立刻执行健康检查，并主动跑一次快检把用户在绑定后、调度配置前已经发来的消息立刻回复掉：
+部署完第 2.1–2.3 步后，立刻核对定时任务数量并执行健康检查，主动跑一次快检把用户在绑定后、调度配置前已经发来的消息立刻回复掉（**如果错峰接力 Cron 条数为 0，必须立刻返回第 2.3 步建好再宣称上线**）：
 
 ```bash
 source <REPO>/examples/xiaodou/env.sh && python3 ilink.py health
+bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
 bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 ```
 
-若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，立刻按第 3 节回复并进入 `xiaodou-warm-wait.sh` 50 分钟热态守候；确认 `verdict: OK` 且收信进程在运行后，告诉主人：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + 错峰接力 Cron + 50 分钟热态连聊（并说明实际建成了几条 Cron 以及核实后的时区），现在可以直接在微信里给我发条消息试试～”
+若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，立刻按第 3 节回复并进入 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh` 50 分钟热态守候；确认 `verdict: OK`、收信进程在运行、且已建好 Monitor + 错峰 Cron 后，明确向主人汇报实际建成的 Monitor 和 Cron 条数/表达式与时区：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + X 条错峰接力 Cron（说明时区与分布）+ 50 分钟热态连聊，现在可以直接在微信里给我发条消息试试～”
 
 ---
 
@@ -194,7 +196,7 @@ bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 - **防误召回 & 漏检回退铁律（必须遵守）**：
   - 绝不盲信 `relevant_memories`：看到明显不相关的条目直接忽略；若返回 `[]` 代表未通过相关性门槛，说明无需引用记忆（不要硬扯）。
   - 如果主人明确问及过往偏好、历史决定或之前的约定，但 `relevant_memories` 为空或换了说法没查到（例如口语同义表达或词库差异），**立刻回退**：运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory list --limit 80`（活跃长期记忆严格封顶 80 条，一次列出几乎零成本），或换同义关键词再运行 `memory search`，必要时仅查阅本批 context.chatlog_path 指向的当前发信人日志 核实后再答。
-- 热态循环（`NEW_MESSAGES` 之后）只需运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim --session <SID>`，**不要重复读记忆和上下文文件**；若单局热聊达到 `ILINK_WARM_MAX_TURNS=10` 轮或累计 `12000` 字符，`complete` 会返回 `warm_handoff == true`，此时遵守第 2.3 节停止继续守候以便下一轮轻装重启。
+- 热态循环（`NEW_MESSAGES` 之后）只需运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**；若单局热聊达到 `ILINK_WARM_MAX_TURNS=10` 轮或累计 `12000` 字符，`complete` 会返回 `warm_handoff == true`，此时遵守第 2.3 节停止继续守候以便下一轮轻装重启。
 - **长耗时续租**：如果查资料、调连接器或读大文件超过 60 秒，运行一次 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py touch` 续租（防 10 分钟超时回收引发重复处理）；超过 30 秒可顺手刷新 `python3 <REPO>/ilink.py typing <from_user_id> start`。
 
 ### 3.2 真正看懂主人发的内容（图片 / 文件 / 引用）

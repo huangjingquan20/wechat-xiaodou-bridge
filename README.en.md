@@ -37,7 +37,7 @@ See [`AGENTS.md`](AGENTS.md) and [`examples/xiaodou/README.md`](examples/xiaodou
 
 ## Context, memory and reply timing
 
-The 50-minute idle window is a target. The cloud test covered 15 separate 180-second calls. A daytime relay can take over after 30 minutes, preserving the remaining idle time. With an existing installation, refresh the Monitor and Cron prompts from AGENTS.md to support `action=relay` and `--session`. The upgrade helper only updates local files and restarts an already running receiver. It does not edit platform tasks.
+The 50-minute idle window is a target. The cloud test covered 15 separate 180-second calls. With an existing installation, refresh the Monitor and Cron prompts from AGENTS.md; the upgrade helper only updates local files and restarts an already running receiver. It does not edit platform tasks.
 
 The default setup needs no additional API key or model download. Cold starts and direct LLM replies use up to 300 characters of history and memory for greetings, 1,000 for casual chat, 2,000 for recall and 3,200 for complex tasks. The current message is outside this budget. Cold starts discard older chat lines before trimming the rolling summary and preserve a prefix of fresh shared context even under tight budgets.
 

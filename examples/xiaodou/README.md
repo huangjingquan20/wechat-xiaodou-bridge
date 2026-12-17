@@ -56,7 +56,7 @@
 | `xiaodou-onboard.sh` / `xiaodou_onboard.py` | 非阻塞扫码登录 + 自动串联 600s Owner 绑定，1~2 秒返回本地二维码图不卡 Bash 超时 |
 | `xiaodou-receiver.sh` | 管理后台收信进程（支持 `XIAODOU_RECEIVER_MODE=queue\|llm`，`ensure`/`start`/`stop`/`restart`/`status`） |
 | `xiaodou-check.sh` | Cron / 手动巡检入口（自动保活收信 + 一步认领与上下文加载，支持 `--no-wait`） |
-| `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认 1s 轮询、50 分钟空闲 `3000s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
+| `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认 0.5s 轮询、50 分钟空闲 `3000s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
 | `xiaodou-monitor.sh` | 1 小时 `Monitor` 严格只读巡检脚本（不留常驻子进程，输出单行 JSON `{"decision":"silent"|"wake",...}`） |
 | `xiaodou_queue.py` | 原子队列、锁、发前连发合并、安全发送、聊天落盘与共享记忆 CLI（纯 Python 标准库） |
 | `xiaodou_latency.py` | 本地记录文本首回复的分段耗时并计算分位数。缺少此模块时仍可认领和发送消息 |
@@ -132,9 +132,7 @@ python3 examples/xiaodou/xiaodou_queue.py latency --mode llm
 
 已有新版脚本时，运行 `bash examples/xiaodou/xiaodou-upgrade.sh`。旧版本首次升级可在仓库根目录运行 `git pull --ff-only && bash examples/xiaodou/xiaodou-upgrade.sh`。脚本只做快进更新和预检，仅当收信服务处于运行状态时重启。保留登录、绑定、路径和自定义配置。加 `--migrate-warm` 可将配置文件中明确写出的旧默认值 IDLE 600、TOTAL 1800 或 3000 更新成 3000 和 6000。若有意使用这些旧值，请省略迁移参数。
 
-旧实例还需同步 AGENTS.md 第 2.2、2.3 节的调度提示词。更新脚本不会修改云平台上的任务。UTC 小时段使用 `0-16,23`，上海时区使用 `0,7-23`。每轮 `complete` 返回新的 `warm_session`，守候、续接、认领都传 `--session <SID>`。空闲倒计时从回复完成时开始，达到上下文限制或切换账号时结束当前会话。单个工作进程另有 6000 秒上限，这只是保护值，平台可能更早中断。
-
-白天已有的接力 Cron 在当前工作进程运行满 1800 秒后，若没有待处理消息或处理中批次，可收到 `action=relay`。新工作进程继承剩余空闲时间和新会话编号，旧编号立即失效。新进程首次认领时加载上下文。夜间没有接力 Cron 时，若平台中断，后续消息由下一次巡检处理。
+旧实例还需同步 AGENTS.md 第 2.2、2.3 节的调度提示词（确保已创建错峰接力 Cron 而不只靠 1 小时 Monitor）。更新脚本不会修改云平台上的任务。UTC 小时段使用 `0-16,23`，上海时区使用 `0,7-23`。空闲倒计时从回复完成时开始，达到上下文限制或切换账号时结束当前会话。单个工作进程另有 6000 秒上限，这只是保护值，平台可能更早中断。
 
 同一批只处理同一个发信人。主账号沿用原路径，其他账号的队列模式记忆和日志分别存放在对应根目录的 `senders/<账号哈希>/` 下。旧日志无法自动区分历史发信人。记忆的 `confidence` 表示来源，`explicit` 为显式写入，`inferred` 为规则提取，`unknown` 为来源未标注。纠错请优先传 UPDATE 和 target_id，目标不存在时不会改写其他记忆。
 
@@ -167,7 +165,7 @@ ILINK_WARM_TOTAL=6000
 ILINK_WARM_RELAY_AFTER=1800
 ILINK_WARM_ADAPTIVE=0  # 1 表示首次短等，收到追问后恢复完整空闲窗口
 ILINK_WARM_FIRST_IDLE=900
-ILINK_WARM_POLL=1
+ILINK_WARM_POLL=0.5
 
 # Mem0 风格上下文压缩与长期记忆调优
 ILINK_MEMORY_ENABLED=1               # 设为 0 可关闭压缩回退为原始流水
@@ -177,10 +175,6 @@ ILINK_SEMANTIC_SEARCH=1              # 1 启用概念向量语义排序；0 仅 
 ILINK_EMBEDDING_MODEL_DIR=""         # 可选本地可信句向量模型目录（留空仅用内置向量）
 ILINK_LATENCY_ENABLED=1              # 1 记录本地首条回复耗时分布；0 停用
 ILINK_CTX_CHAR_BUDGET=3200           # 冷启动压缩上下文字符预算
-ILINK_DYNAMIC_CONTEXT=1              # 设为 0 固定使用预算上限
-ILINK_SEMANTIC_SEARCH=1              # 设为 0 关闭概念向量和句向量检索
-ILINK_EMBEDDING_MODEL_DIR=""          # 可选本地中文句向量模型目录，留空使用内置概念向量
-ILINK_LATENCY_ENABLED=1              # 设为 0 停止保存新的回复耗时统计
 ILINK_RECENT_TURNS=6                 # 保留最近完整对话轮数（12 行）
 ILINK_CHATLOG_LINE_MAX_CHARS=240     # 单行聊天记录最大裁剪字符
 ILINK_MEMORY_TOP_K=8                 # 每次检索最多注入长期记忆条数

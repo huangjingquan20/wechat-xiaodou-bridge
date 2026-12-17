@@ -32,6 +32,13 @@ Xiaodou follows [`AGENTS.md`](AGENTS.md) end-to-end:
 
 See [`AGENTS.md`](AGENTS.md) and [`examples/xiaodou/README.md`](examples/xiaodou/README.md) for the full Chinese deployment contract and tuning guide.
 
+## Verified Media & Protocol Notes
+
+- **Images**: supported (`send-image` / `proactive-image`).
+- **Audio / Voice**: Tencent's iLink channel silently drops outbound voice messages (`send-voice`), but sending `.mp3` audio files via `send-file` / `proactive-file` plays normally in WeChat.
+- **Video**: supports sending video files up to **256 KB** (`send-video` / `proactive-video`).
+- **Login lifetime**: `bot_token` is issued by Tencent's iLink server without a silent refresh endpoint; once it truly expires after the 1-hour `-14` backoff window, a quick QR re-scan (`xiaodou-onboard.sh start --force`) is required.
+
 ## Tests
 
 ```bash

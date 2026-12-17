@@ -22,6 +22,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
 import math
+from functools import lru_cache
 import os
 import re
 import time
@@ -77,7 +78,11 @@ _SYNONYM_GROUPS = (
     ("syn:budget_report", ("周报", "汇报", "报告", "预算", "费用", "报销")),
 )
 
+_COMMUTE = (r"(?:我|主人)(?:平时|一般|通常|每天|工作日)(?:上班|去公司|通勤)?"
+            r"(?:坐地铁|搭公交|骑车上班|开车上班)")
+
 _EXCLUSIVE_SLOTS = (
+    ("slot:commute", re.compile(_COMMUTE)),
     ("slot:location", re.compile(r"(?:住在|搬到|移到|迁到|搬去|住址|常驻)", re.IGNORECASE)),
     ("slot:beverage", re.compile(r"(?:美式|拿铁|卡布奇诺|咖啡|乌龙茶|绿茶|红茶|奶茶|饮品|饮料)", re.IGNORECASE)),
     ("slot:weekly_meeting", re.compile(r"(?:周会|项目会|例会)", re.IGNORECASE)),
@@ -152,7 +157,8 @@ _FACT_RULES = (
         0.80,
         re.compile(
             r"(?:我|平时|一般|比较|更)?(?:喜欢|习惯|偏好|爱吃|爱喝|不喜欢|"
-            r"讨厌|忌口|不吃|常用|prefer|favorite|allergic)",
+            r"讨厌|忌口|不吃|常用|prefer|favorite|allergic)|"
+            r"(?:我|主人)都只(?:订|选|坐|用|买)|" + _COMMUTE,
             re.IGNORECASE,
         ),
     ),
@@ -185,6 +191,29 @@ def get_memory_engine():
 
 def get_ctx_char_budget():
     return _env_int("ILINK_CTX_CHAR_BUDGET", 3200, minimum=400)
+
+
+_OPENERS = {"你好", "您好", "在吗", "在不在", "早", "早安", "hi", "hello", "hey"}
+
+
+def context_policy(query, char_budget=None):
+    """Select a ceiling for history and memories, never the incoming message."""
+    q = str(query or "").strip().strip("。！？!?，,~～ ").lower()
+    limit = get_ctx_char_budget()
+    if char_budget is not None:
+        return "fixed", max(300, int(char_budget))
+    if os.getenv("ILINK_DYNAMIC_CONTEXT", "1") == "0":
+        return "fixed", limit
+    if q in _OPENERS:
+        return "greeting", min(300, limit)
+    if not q or len(q) >= 100 or re.search(
+            r"分析|方案|代码|排查|文件|附件|表格|对比|整理|总结|报告|预算|部署|优化|"
+            r"设计|继续|接着|刚才|上面|这个|那个|\.(pdf|xlsx?|docx?|csv|py)\b", q):
+        return "task", limit
+    if re.search(r"记得|记不记|以前|之前|上次|约定|偏好|喜欢|习惯|曾经|还记|我的|平时|"
+                 r"remember|last time|used to", q) or _concept_vector(q):
+        return "recall", min(2000, limit)
+    return "chat", min(1000, limit)
 
 
 def get_recent_turns():
@@ -452,40 +481,44 @@ def _char_jaccard(text_a, text_b):
     return _jaccard(ca, cb)
 
 
+_UNIVERSAL_CLAUSE = re.compile(r"(?:不管|无论|凡是|任何).{0,60}?(?:都|也|一律|总是)")
+
+
 def extract_candidate_facts(user_text, bot_text=""):
-    """Extract at most 2 concise durable facts from one user/bot turn."""
+    """Learn from user statements only. Keep bot_text for caller compatibility."""
     candidates = []
     seen = set()
-    sources = ((str(user_text or ""), True), (str(bot_text or ""), False))
-
-    for raw_block, is_user in sources:
-        if not raw_block.strip():
+    for seg in re.findall(r"[^。\n!?！？;；]+[?？]?", str(user_text or "")):
+        sent = " ".join(seg.split()).strip()
+        if len(sent) < 4 or sent.lower() in _GREETING_ONLY or contains_secret(sent):
             continue
-        for seg in re.split(r"[。\n!?！？;；]+", raw_block):
-            sent = " ".join(seg.split()).strip()
-            if len(sent) < 6 or sent.lower() in _GREETING_ONLY:
+        if (sent.endswith(("?", "？", "吗", "么", "呢"))
+                or re.search(r"还记得|是否|是不是|^(假如|如果|比如)", sent)):
+            continue
+        # "不管什么报告都..." is a condition. Keep checking the main clause
+        # so "不管什么报告都怎么写" is still recognized as a question.
+        question_text = _UNIVERSAL_CLAUSE.sub("", sent)
+        if re.search(r"什么|哪里|哪儿|哪个|(?<!决定)怎么|几[点号岁]", question_text):
+            continue
+        for cat, imp, pat in _FACT_RULES:
+            if not pat.search(sent):
                 continue
-            if contains_secret(sent):
+            if cat == "preference" and not re.search(r"我|主人|\b(?:i|my)\b", sent, re.I):
                 continue
-            # Only extract bot text if it states explicit decisions/paths/reminders
-            for cat, imp, pat in _FACT_RULES:
-                if not is_user and cat == "profile":
-                    continue
-                if pat.search(sent):
-                    clipped = sent[:160].rstrip("，, ")
-                    norm = clipped.lower()
-                    if norm in seen:
-                        break
-                    seen.add(norm)
-                    candidates.append({
-                        "content": clipped,
-                        "category": cat,
-                        "importance": imp,
-                        "op_hint": "UPDATE" if _has_update_cue(clipped) else "ADD",
-                    })
-                    break
+            clipped = sent[:160].rstrip("，, ")
+            norm = clipped.lower()
+            if norm in seen:
+                break
+            seen.add(norm)
+            candidates.append({
+                "content": clipped,
+                "category": cat,
+                "importance": imp,
+                "op_hint": "UPDATE" if _has_update_cue(clipped) else "ADD",
+            })
             if len(candidates) >= 2:
                 return candidates
+            break
     return candidates
 
 
@@ -922,6 +955,76 @@ def _recency_importance(mem, cur_now):
     return 0.6 * imp + 0.4 * rec
 
 
+# Sparse intent vectors. A phrase can activate multiple dimensions, so
+# "早餐配什么喝" ranks a breakfast drink above unrelated drink preferences.
+_CONCEPTS = tuple(re.compile(pattern, re.I) for pattern in (
+    r"忌口|不吃|不能吃|过敏|别放|不要放|少放|下单.*(避开|注意)|点(餐|菜|外卖).*(避开|注意)|饮食禁忌",
+    r"喝啥|喝什么|喝点什么|配什么喝|饮品|饮料|咖啡|拿铁|美式咖啡|乌龙茶|绿茶|奶茶|解渴|coffee",
+    r"早餐|早饭|早上吃|早晨吃|起床后吃|breakfast",
+    r"住在哪|住在|住址|居住|搬到|搬去|家在|收货地址|快递寄到|寄到哪|家住|常驻",
+    r"怎么称呼|叫我什么|我叫|我的名字|主人叫|主人姓名|如何称呼|叫我[\u4e00-\u9fff]{2,4}$",
+    r"上班.*(怎么去|交通)|通勤|坐地铁|骑车上班|搭公交|开车上班|去公司.*(怎么走|坐什么)",
+    r"汇报|周报|每周.*进展|本周.*进度|工作小结|周总结",
+    r"例会|周会|开会|团队碰头|碰头会|会议|同步进度",
+    r"仓库在|代码库|项目目录|源码.*(放|存|哪)|部署目录|项目路径|工程目录",
+    r"回复.*(简短|简洁|精简)|长话短说|少啰嗦|言简意赅|别写太长|回答.*(短|简)|说话.*风格",
+    r"生日|出生日期|哪天出生|哪天吹蜡烛|生日蛋糕",
+    r"宠物|毛孩子|猫咪|狗狗|养猫|养狗|猫粮|狗粮|铲屎官",
+    r"几点睡|睡觉|就寝|上床休息|熬夜|作息",
+    r"健身|锻炼身体|运动习惯|跑步|游泳|打羽毛球|保持身材",
+))
+
+
+def _concept_vector(text):
+    return {i for i, pattern in enumerate(_CONCEPTS) if pattern.search(text)}
+
+
+@lru_cache(maxsize=1)
+def _local_encoder(path):
+    from sentence_transformers import SentenceTransformer
+    encoder = SentenceTransformer(path, local_files_only=True, trust_remote_code=False)
+    # Incomplete local snapshots can silently tokenize everything as [UNK].
+    probes = ["月球绕地球公转", "汽车停在车库里"]
+    tokenizer = getattr(encoder, "tokenizer", None)
+    if tokenizer is not None and getattr(tokenizer, "unk_token", None):
+        for probe in probes:
+            tokens = tokenizer.tokenize(probe)
+            if not tokens or tokens.count(tokenizer.unk_token) >= len(tokens) / 2:
+                return None
+    vectors = encoder.encode(probes, normalize_embeddings=True, show_progress_bar=False)
+    if not float(vectors[0] @ vectors[1]) < 0.68:
+        return None
+    return encoder
+
+
+def _semantic_scores(query, active):
+    scores = [0.0] * len(active)
+    if os.getenv("ILINK_SEMANTIC_SEARCH", "1") == "0":
+        return scores
+    q = _concept_vector(query)
+    if q:
+        for i, m in enumerate(active):
+            doc = _concept_vector(m["content"])
+            if doc:
+                scores[i] = len(q & doc) / math.sqrt(len(q) * len(doc))
+    path = os.getenv("ILINK_EMBEDDING_MODEL_DIR", "")
+    if path and os.path.isdir(path):
+        try:
+            encoder = _local_encoder(path)
+            if encoder is None:
+                return scores
+            vectors = encoder.encode(
+                [query] + [m["content"] for m in active],
+                normalize_embeddings=True, show_progress_bar=False)
+            for i, vector in enumerate(vectors[1:]):
+                similarity = float(vector @ vectors[0])
+                if math.isfinite(similarity) and similarity >= 0.68:
+                    scores[i] = max(scores[i], min(1.0, similarity))
+        except Exception:
+            pass  # Optional encoder unavailable. Keep the offline intent scores.
+    return scores
+
+
 def _score_memories_bm25(active, query, cur_now):
     q_tokens = tokenize(query)
     q_set = set(q_tokens)
@@ -946,7 +1049,8 @@ def _score_memories_bm25(active, query, cur_now):
     b = 0.75
 
     scored = []
-    for m, toks in zip(active, doc_tokens):
+    semantic = _semantic_scores(query, active)
+    for m, toks, similarity in zip(active, doc_tokens, semantic):
         tf = Counter(toks)
         dl = max(1, len(toks))
         bm25 = 0.0
@@ -969,6 +1073,7 @@ def _score_memories_bm25(active, query, cur_now):
         # unrelated queries (e.g. "量子计算机") never hallucinate high scores.
         passes_gate = (
             ent_score >= 0.30
+            or similarity >= 0.65
             or syn_hits >= 1
             or (
                 bm25 > 0.0
@@ -986,10 +1091,10 @@ def _score_memories_bm25(active, query, cur_now):
         lex_score = (0.65 * bm_sat + 0.35 * coverage) if matched_terms > 0 else 0.0
         sem_signal = max(ent_score, 0.72 if syn_hits >= 1 else 0.0)
         rec_imp = _recency_importance(m, cur_now)
-        total = 0.55 * lex_score + 0.30 * sem_signal + 0.15 * rec_imp
+        total = 0.55 * lex_score + 0.30 * max(sem_signal, similarity) + 0.15 * rec_imp
         if total < 0.22:
             continue
-        scored.append((total, bm25, m))
+        scored.append((total, bm25, m, similarity))
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return scored
@@ -1009,14 +1114,17 @@ def search_memories(state_dir, query, user_id="owner", top_k=None, now=None):
         m for m in store.get("memories", [])
         if _is_active(m, cur_now) and (not user_id or m.get("user_id") == user_id)
     ]
+    return _search_active(active, query, user_id, k, cur_now)
+
+
+def _search_active(active, query, user_id, k, cur_now):
     if not active:
         return []
-
     q_clean = str(query or "").strip()
     results = []
     if q_clean:
         hits = _score_memories_bm25(active, q_clean, cur_now)
-        for score, _rb, m in hits[:k]:
+        for score, _rb, m, similarity in hits[:k]:
             results.append({
                 "id": m["id"],
                 "content": m["content"],
@@ -1026,6 +1134,7 @@ def search_memories(state_dir, query, user_id="owner", top_k=None, now=None):
                 "score": round(score, 4),
                 "updated_at": m.get("updated_at", 0),
                 "match_type": "hybrid",
+                "semantic_score": round(similarity, 4),
             })
     else:
         ranked = sorted(
@@ -1068,6 +1177,16 @@ def load_summary(state_dir):
 
 def _strip_chatlog_prefix(line):
     return _CHATLOG_PREFIX_RE.sub("", line.strip())
+
+
+def _prompt_summary(summary_state):
+    # The on-disk summary includes snapshots of facts. Only live search
+    # knows which of those have since been corrected, deleted or expired.
+    if not summary_state.get("total_compactions"):
+        return str(summary_state.get("summary") or "")
+    topics = [t for t in summary_state.get("recent_topics", [])
+              if not any(rule.search(t) for _, _, rule in _FACT_RULES)]
+    return "；".join(topics[-4:])
 
 
 def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, now=None):
@@ -1132,22 +1251,9 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
             "expired_archived": pruned,
         }
 
-    # 1. Extract facts from uncompacted chatlog lines
-    ops = []
-    for raw in uncompacted:
-        clean = _strip_chatlog_prefix(raw)
-        is_user = "用户：" in raw[:30] or "主人：" in raw[:30] or "user:" in raw[:30].lower()
-        extracted = extract_candidate_facts(clean if is_user else "", "" if is_user else clean)
-        for item in extracted:
-            ops.append({**item, "source": "compaction"})
-    if ops:
-        _ingest_locked(store, ops, user_id=user_id, source="compaction", now=cur_now)
-
-    # 2. Dedupe near-identical active memories and enforce cap
-    active = [
-        m for m in store["memories"]
-        if _is_active(m, cur_now) and m.get("user_id") == user_id
-    ]
+    # record_turn already ingested these turns. Replaying older statements
+    # here can undo later corrections or resurrect explicitly deleted facts.
+    # Dedupe near-identical active memories and enforce cap.
     max_active = get_memory_max_active()
     if len(active) > max_active:
         # Merge high-overlap duplicates first (>= 0.62)
@@ -1187,7 +1293,7 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
                 })
                 pruned += 1
 
-    # 3. Rebuild bounded rolling summary (<= 800 chars)
+    # Rebuild bounded rolling summary (<= 800 chars)
     active_after = [
         m for m in store["memories"]
         if _is_active(m, cur_now) and m.get("user_id") == user_id
@@ -1295,7 +1401,33 @@ def _read_shared_context(state_dir, shared_max_age_hours=6, now=None):
 def _clip_line(line, max_chars):
     if len(line) <= max_chars:
         return line
-    return line[: max(1, max_chars - 3)].rstrip() + "..."
+    if max_chars <= 3:
+        return line[:max(0, max_chars)]
+    return line[:max_chars - 3].rstrip() + "..."
+
+
+def _chatlog_tail(path, count):
+    """Read complete nonblank lines backwards without decoding the whole log."""
+    lines = []
+    try:
+        with open(path, "rb") as f:
+            pos = f.seek(0, os.SEEK_END)
+            partial = b""
+            while pos and len(lines) < count:
+                size = min(pos, 16384)
+                pos -= size
+                f.seek(pos)
+                chunks = (f.read(size) + partial).split(b"\n")
+                partial = chunks.pop(0) if pos else b""
+                for chunk in reversed(chunks):
+                    line = chunk.decode("utf-8", "replace").rstrip("\r")
+                    if line.strip():
+                        lines.append(line)
+                        if len(lines) == count:
+                            break
+    except OSError:
+        return []
+    return lines[::-1]
 
 
 def build_compressed_context(state_dir, ddir, query="", user_id="owner",
@@ -1303,26 +1435,24 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
                              char_budget=None, top_k=None, now=None):
     """Build strictly budgeted cold-start context for Xiaodou."""
     cur_now = int(time.time()) if now is None else int(now)
-    budget = get_ctx_char_budget() if char_budget is None else max(300, int(char_budget))
+    profile, budget = context_policy(query, char_budget)
     k = get_memory_top_k() if top_k is None else max(1, int(top_k))
     line_cap = get_chatlog_line_max_chars()
 
     chatlog_path = os.path.join(ddir, CHATLOG_NAME)
-    all_lines = []
-    try:
-        with open(chatlog_path, "r", encoding="utf-8", errors="replace") as f:
-            all_lines = [ln.rstrip("\r\n") for ln in f if ln.strip()]
-    except OSError:
-        all_lines = []
-
-    raw_tail = all_lines[-max(1, int(chatlog_lines)):]
+    raw_tail = _chatlog_tail(chatlog_path, max(1, int(chatlog_lines)))
     shared_path, shared_status, shared_text, raw_shared_len = _read_shared_context(
         state_dir, shared_max_age_hours=shared_max_age_hours, now=cur_now
     )
     raw_chars = sum(len(ln) for ln in raw_tail) + (raw_shared_len if shared_status == "fresh" else 0)
 
+    q_stripped = str(query or "").strip().strip("。！？!?，,~～ ").lower()
+    greeting = not q_stripped or q_stripped in _GREETING_ONLY
     keep_lines_n = min(max(1, int(chatlog_lines)), get_recent_turns() * 2)
-    recent_chatlog = [_clip_line(ln, line_cap) for ln in all_lines[-keep_lines_n:]]
+    # Keep the regular window for acknowledgements like "好的" and media.
+    if q_stripped in _OPENERS:
+        keep_lines_n = min(keep_lines_n, 2)
+    recent_chatlog = [_clip_line(ln, line_cap) for ln in raw_tail[-keep_lines_n:]]
 
     if shared_text and len(shared_text) > 1500:
         shared_text = shared_text[:1497].rstrip() + "..."
@@ -1337,8 +1467,8 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
         if _is_active(m, cur_now) and m.get("user_id") == user_id
     ]
     active_count = len(active_mems)
-    rolling_summary = str(summary_state.get("summary") or "")
-    mem_hits = search_memories(state_dir, query, user_id=user_id, top_k=k, now=cur_now)
+    rolling_summary = _prompt_summary(summary_state)
+    mem_hits = [] if greeting else _search_active(active_mems, query, user_id, k, cur_now)
     relevant_memories = [
         {
             "id": m["id"],
@@ -1349,8 +1479,7 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
         for m in mem_hits
     ]
     pinned_profile = []
-    q_stripped = str(query or "").strip()
-    if not relevant_memories and (not q_stripped or q_stripped.lower() in _GREETING_ONLY):
+    if greeting:
         prof = [
             m for m in active_mems
             if m.get("category") in ("profile", "preference", "decision")
@@ -1373,21 +1502,36 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
             + sum(len(ln) for ln in recent_chatlog)
         )
 
-    # Enforce strict character budget cleanly while keeping core recent context.
+    # The summary also contains copies of facts. Avoid paying twice for a hit.
+    included = {m["content"] for m in relevant_memories + pinned_profile}
+    rolling_summary = "；".join(p for p in rolling_summary.split("；") if p not in included)
+
+    # Keep a useful prefix of a fresh handoff even when the last two lines
+    # alone exceed the budget. Short handoffs need no reserved padding.
+    shared_floor = min(len(shared_text or ""), budget // 3)
     while _total_chars() > budget:
-        if pinned_profile:
+        excess = _total_chars() - budget
+        if len(recent_chatlog) > 2:
+            recent_chatlog.pop(0)
+        elif rolling_summary:
+            rolling_summary = _clip_line(rolling_summary, len(rolling_summary) - excess)
+        elif pinned_profile and profile != "greeting":
             pinned_profile.pop()
         elif len(relevant_memories) > 2:
             relevant_memories.pop()
-        elif len(recent_chatlog) > 2:
-            recent_chatlog.pop(0)
-        elif len(rolling_summary) > 200:
-            rolling_summary = rolling_summary[: max(200, len(rolling_summary) - 150)].rstrip() + "..."
-        elif shared_text and len(shared_text) > 400:
-            shared_text = shared_text[: max(400, len(shared_text) - 200)].rstrip() + "..."
-        elif relevant_memories:
+        elif shared_text and len(shared_text) > shared_floor:
+            shared_text = _clip_line(shared_text, max(shared_floor, len(shared_text) - excess))
+        elif pinned_profile and sum(len(m["content"]) for m in pinned_profile) > budget // 2:
+            pinned_profile.pop()
+        elif len(relevant_memories) > 1:
+            relevant_memories.pop()
+        elif relevant_memories and len(relevant_memories[0]["content"]) > budget // 2:
             relevant_memories.pop()
         else:
+            if recent_chatlog:
+                available = sum(map(len, recent_chatlog)) - excess
+                cap = max(0, available) // len(recent_chatlog)
+                recent_chatlog = [_clip_line(ln, cap) for ln in recent_chatlog]
             break
 
     compressed_chars = _total_chars()
@@ -1409,6 +1553,7 @@ def build_compressed_context(state_dir, ddir, query="", user_id="owner",
             "enabled": True,
             "engine": get_memory_engine(),
             "char_budget": budget,
+            "profile": profile,
             "raw_chars": raw_chars,
             "compressed_chars": compressed_chars,
             "saved_pct": saved_pct,
@@ -1480,8 +1625,10 @@ def record_turn(state_dir, ddir, user_text="", bot_text="", events=None,
     for ev in events or []:
         if isinstance(ev, dict):
             ops.append(ev)
-    for item in extract_candidate_facts(user_text, bot_text):
-        ops.append({**item, "ref": ref, "source": source})
+    # Explicit events are authoritative, especially UPDATE and DELETE.
+    if not ops:
+        for item in extract_candidate_facts(user_text, bot_text):
+            ops.append({**item, "ref": ref, "source": source})
 
     with memory_lock(state_dir):
         store = _load_store_locked(state_dir, now=cur_now)
@@ -1552,6 +1699,9 @@ def get_memory_stats(state_dir, ddir, user_id="owner"):
         "warm_session_turns": int(warm_sess.get("turns") or 0),
         "warm_session_chars": int(warm_sess.get("chars") or 0),
         "char_budget": get_ctx_char_budget(),
+        "dynamic_context": os.getenv("ILINK_DYNAMIC_CONTEXT", "1") != "0",
+        "semantic_search": os.getenv("ILINK_SEMANTIC_SEARCH", "1") != "0",
+        "local_model_configured": bool(os.getenv("ILINK_EMBEDDING_MODEL_DIR")),
     }
 
 

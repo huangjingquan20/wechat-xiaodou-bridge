@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Xiaodou-tuned segmented warm wait helper: keeps an active Xiaodou turn warm
-# for up to ILINK_WARM_IDLE seconds (default 600s = 10 min) across safe
+# for up to ILINK_WARM_IDLE seconds (default 3000s = 50 min) across safe
 # ILINK_WARM_CALL_CAP segments (default 200s < Xiaodou's 300s Bash timeout).
 #
 # Usage:
@@ -35,9 +35,9 @@ source "$SCRIPT_DIR/env.sh"
 STATE_DIR="$ILINK_HOOK_STATE_DIR"
 WARM="$STATE_DIR/ilink-warm.json"
 PENDING="$STATE_DIR/ilink-pending.json"
-IDLE="${ILINK_WARM_IDLE:-600}"
+IDLE="${ILINK_WARM_IDLE:-3000}"
 CALL_CAP="${ILINK_WARM_CALL_CAP:-200}"
-TOTAL="${ILINK_WARM_TOTAL:-1800}"
+TOTAL="${ILINK_WARM_TOTAL:-3000}"
 POLL="${ILINK_WARM_POLL:-1}"
 HB_INTERVAL=10
 

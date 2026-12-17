@@ -75,7 +75,9 @@ class QueueOnlyReceiverTest(unittest.TestCase):
         # Pending file has the batch; commit-pending ledger cleaned up.
         with open(os.path.join(self.state, "ilink-pending.json"),
                   encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"msgs": msgs})
+            queued = json.load(f)
+            self.assertGreater(queued["msgs"][0].pop("_received_ms"), 0)
+            self.assertEqual(queued, {"msgs": msgs})
         self.assertFalse(os.path.exists(
             os.path.join(self.state, "ilink-commit-pending.json")))
         # Receiver heartbeat refreshed, Muse hook heartbeat untouched.
@@ -669,6 +671,25 @@ class XiaodouShellScriptsTest(unittest.TestCase):
         )
         self.assertEqual(r.stdout.strip(), "TOTAL_CAP")
         self.assertFalse(os.path.exists(os.path.join(self.state, "ilink-warm.json")))
+
+    def test_env_sh_warm_standby_defaults(self):
+        env_sh = os.path.join(XIAODOU_DIR, "env.sh")
+        r = subprocess.run(
+            [
+                "bash", "-c",
+                'unset ILINK_WARM_IDLE ILINK_WARM_CALL_CAP ILINK_WARM_TOTAL '
+                'ILINK_DYNAMIC_CONTEXT ILINK_SEMANTIC_SEARCH ILINK_LATENCY_ENABLED; '
+                f'ILINK_DATA_DIR={self.data!r} ILINK_HOOK_STATE_DIR={self.state!r} '
+                f'source {env_sh!r}; '
+                'printf "%s %s %s %s %s %s\\n" "$ILINK_WARM_IDLE" '
+                '"$ILINK_WARM_CALL_CAP" "$ILINK_WARM_TOTAL" '
+                '"$ILINK_DYNAMIC_CONTEXT" "$ILINK_SEMANTIC_SEARCH" '
+                '"$ILINK_LATENCY_ENABLED"',
+            ],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "3000 200 3000 1 1 1")
 
     def test_receiver_sh_ensure_monitor_and_stop_end_to_end(self):
         # Provide a fast fake ilink.py so daemon.py --queue-only loops cleanly offline.

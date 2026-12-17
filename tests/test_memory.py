@@ -40,6 +40,221 @@ class Mem0CoreTest(unittest.TestCase):
         os.makedirs(self.state)
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
+    def test_dynamic_budgets_and_override(self):
+        with open(os.path.join(self.data, xm.CHATLOG_NAME), "w", encoding="utf-8") as f:
+            f.write(("长消息" * 110 + "\n") * 20)
+        with mock.patch.dict(os.environ, {"ILINK_CTX_CHAR_BUDGET": "3200"}):
+            for query, tier, cap in [("你好！", "greeting", 300), ("随便聊聊", "chat", 1000),
+                                     ("上次我们约了哪天", "recall", 2000),
+                                     ("帮我分析这份表格", "task", 3200)]:
+                ctx = xm.build_compressed_context(self.state, self.data, query)
+                info = ctx["compression"]
+                self.assertEqual((info["profile"], info["char_budget"]), (tier, cap))
+                self.assertLessEqual(info["compressed_chars"], cap)
+        with mock.patch.dict(os.environ, {"ILINK_CTX_CHAR_BUDGET": "700"}):
+            self.assertEqual(xm.context_policy("上次说的"), ("recall", 700))
+            self.assertEqual(xm.context_policy("你好", 1200), ("fixed", 1200))
+            with mock.patch.dict(os.environ, {"ILINK_DYNAMIC_CONTEXT": "0"}):
+                self.assertEqual(xm.context_policy("你好"), ("fixed", 700))
+
+    def test_semantic_paraphrase_filter_and_fallback(self):
+        xm.record_turn(self.state, self.data, "我平时坐地铁。我喜欢养猫。")
+        xm.record_turn(self.state, self.data, "今天坐地铁")
+        self.assertEqual(len(xm.list_memories(self.state)), 2)
+        query = "上班都怎么去"
+        with mock.patch.dict(os.environ, {"ILINK_SEMANTIC_SEARCH": "0"}):
+            self.assertFalse(xm.search_memories(self.state, query))
+        with mock.patch.dict(os.environ, {"ILINK_EMBEDDING_MODEL_DIR": self.tmp}), \
+                mock.patch.object(xm, "_local_encoder", side_effect=ImportError):
+            hits = xm.search_memories(self.state, query)
+        self.assertEqual([h["content"] for h in hits], ["我平时坐地铁"])
+        self.assertEqual(hits[0]["semantic_score"], 1)
+        self.assertFalse(xm.search_memories(self.state, query, user_id="someone_else"))
+        self.assertFalse(xm.search_memories(self.state, "解释光合作用"))
+        xm.delete_memory(self.state, hits[0]["id"])
+        self.assertFalse(xm.search_memories(self.state, query))
+
+    def test_local_encoder_rejects_missing_vocabulary_and_scores_dense_hits(self):
+        encoder = mock.Mock()
+        encoder.tokenizer.unk_token = "[UNK]"
+        encoder.tokenizer.tokenize.return_value = ["[UNK]", "[UNK]"]
+        package = mock.Mock()
+        package.SentenceTransformer.return_value = encoder
+        self.addCleanup(xm._local_encoder.cache_clear)
+        with mock.patch.dict(sys.modules, {"sentence_transformers": package}):
+            self.assertIsNone(xm._local_encoder(self.tmp))
+            package.SentenceTransformer.assert_called_once_with(
+                self.tmp, local_files_only=True, trust_remote_code=False)
+        vector = mock.MagicMock()
+        vector.__matmul__.return_value = 0.87
+        encoder.encode.return_value = [vector, vector]
+        xm.ingest_memory_ops(self.state, [{"content": "小区门禁卡在玄关抽屉"}])
+        with mock.patch.dict(os.environ, {"ILINK_EMBEDDING_MODEL_DIR": self.tmp}), \
+                mock.patch.object(xm, "_local_encoder", return_value=encoder):
+            hits = xm.search_memories(self.state, "进楼要刷的东西放哪了")
+        self.assertEqual(hits[0]["semantic_score"], 0.87)
+
+    def test_queue_standalone_without_latency_module(self):
+        script = shutil.copy(xq.__file__, self.tmp)
+        client = os.path.join(self.tmp, "fake_client.py")
+        with open(client, "w", encoding="utf-8") as f:
+            f.write("print('SEND_OK')\n")
+        env = dict(os.environ, ILINK_DATA_DIR=self.data, ILINK_HOOK_STATE_DIR=self.state,
+                   ILINK_CLIENT=client)
+
+        def run(*args):
+            return subprocess.run([sys.executable, "-I", script, *args], env=env,
+                                  capture_output=True, text=True, timeout=10)
+
+        daemon.enqueue_pending_msgs(self.state, self.data, [
+            {"from_user_id": "u", "message_id": "mid", "text": "消息"}])
+        check = run("check", "--auto-claim")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(json.loads(check.stdout)["action"], "work")
+        send = run("send", "--to", "u", "--ctx", "ctx", "--key", "mid", "--text", "测试")
+        self.assertEqual(send.returncode, 0, send.stderr)
+        self.assertIn("SEND_OK", send.stdout)
+        report = run("latency")
+        self.assertEqual(report.returncode, 1)
+        self.assertFalse(json.loads(report.stdout)["available"])
+
+    def test_warm_send_failure_and_duplicate(self):
+        env = {"ILINK_DATA_DIR": self.data, "ILINK_HOOK_STATE_DIR": self.state}
+        daemon.enqueue_pending_msgs(self.state, self.data, [
+            {"from_user_id": "u", "message_id": "mid", "text": "消息"}])
+        xq.claim_pending(self.state, self.data)
+        args = ["send", "--to", "u", "--ctx", "ctx", "--key", "mid", "--text", "测试"]
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+                xq.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 1, "", ""),
+                    subprocess.CompletedProcess([], 0, "SEND_ALREADY_SENT", "")]):
+            self.assertEqual(xq.main(args), 1)
+            self.assertEqual(xq.main(args), 0)
+        report = xq.latency.report(self.state, mode="warm")
+        self.assertEqual((report["samples"], report["failed"]), (1, 1))
+
+    def test_reply_timings_cold_merge_and_first_bubble_only(self):
+        env = {"ILINK_DATA_DIR": self.data, "ILINK_HOOK_STATE_DIR": self.state}
+        msg = {"from_user_id": "private_uid", "message_id": "private_mid",
+               "text": "私人正文", "context_token": "private_ctx"}
+        daemon.enqueue_pending_msgs(self.state, self.data, [msg])
+        result = xq._check_once(self.state, self.data, auto_claim=True)
+        self.assertNotIn("_received_ms", result["batch"]["msgs"][0])
+        daemon.enqueue_pending_msgs(self.state, self.data, [dict(msg, message_id="next")])
+        self.assertTrue(xq.recheck_and_merge(self.state, self.data)["has_new"])
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+                xq.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            for key in ("private_mid-1", "private_mid-2"):
+                self.assertEqual(xq.main(["send", "--to", "private_uid", "--ctx", "private_ctx",
+                                          "--key", key, "--text", "回复正文"]), 0)
+        report = xq.latency.report(self.state, mode="cold")
+        self.assertEqual(report["samples"], 1)
+        self.assertEqual(set(report["ms"]), {"queue", "context", "send", "processing", "total"})
+        with open(os.path.join(self.state, xq.latency.NAME)) as f:
+            contents = f.read()
+            self.assertNotIn("private", contents)
+            self.assertNotIn("正文", contents)
+
+    def test_latency_failures_limits_and_percentiles(self):
+        for i in range(1, 21):
+            xq.latency.record(self.state, "warm", True, total=i, queue=i-1, send=1)
+        xq.latency.record(self.state, "warm", False, total=9999)
+        report = xq.latency.report(self.state)
+        self.assertEqual(report["failed"], 1)
+        self.assertEqual(report["ms"]["total"]["p95"], 19)
+        self.assertEqual(report["slowest_by_mean"], "queue")
+        self.assertEqual(xq.latency.report(self.state, limit=1)["ms"], {})
+        self.assertEqual(xq.latency.report(self.state, mode="cold")["samples"], 0)
+        xq.latency.record(os.path.join(self.state, xq.latency.NAME), "cold", True, send=1)
+
+    def test_universal_statements_and_questions(self):
+        for sentence in ("以后不管什么报告都先给结论", "不管去哪里出差我都只订靠窗座位",
+                         "无论怎么出差我都喜欢靠窗", "凡是什么类型的报告都必须先给结论",
+                         "任何情况下我都喜欢自己决定怎么做"):
+            with self.subTest(sentence=sentence):
+                facts = xm.extract_candidate_facts(sentence)
+                self.assertEqual([f["content"] for f in facts], [sentence])
+                for suffix in ("?", "？", "吗", "呢"):
+                    self.assertFalse(xm.extract_candidate_facts(sentence + suffix))
+        for question in ("以后不管什么报告都怎么写", "你还记得我不管去哪里都喜欢什么",
+                         "任何报告我都喜欢什么格式", "我喜欢什么"):
+            self.assertFalse(xm.extract_candidate_facts(question), question)
+
+    def test_questions_and_bot_guesses_are_not_facts(self):
+        for question in ("你还记得我喜欢喝什么吗？", "我住在哪里", "我喜欢拿铁？", "如果我搬到杭州"):
+            self.assertEqual(xm.extract_candidate_facts(question, "我猜你喜欢喝美式咖啡"), [])
+        facts = xm.extract_candidate_facts("我喜欢茶。你记得我住在哪里吗？")
+        self.assertEqual([f["content"] for f in facts], ["我喜欢茶"])
+
+    def test_compaction_does_not_restore_deleted_preference(self):
+        old = "我喜欢喝美式咖啡"
+        xm.record_turn(self.state, self.data, old)
+        mid = xm.list_memories(self.state)[0]["id"]
+        xm.compact_context(self.state, self.data, force=True)
+        xm.record_turn(self.state, self.data, "忘掉我喜欢喝美式咖啡这件事",
+                       events=[{"op": "DELETE", "target_id": mid}])
+        with open(os.path.join(self.data, xm.CHATLOG_NAME), "w", encoding="utf-8") as f:
+            f.write(f"[2026-12-17 10:00:00] 用户：{old}\n" + "其他话题\n" * 20)
+        for _ in range(2):
+            ctx = xm.build_compressed_context(self.state, self.data, query="咖啡")
+            self.assertEqual(ctx["relevant_memories"], [])
+            self.assertNotIn(old, ctx["rolling_summary"])
+            xm.compact_context(self.state, self.data, force=True)
+
+    def test_tail_multibyte_and_blank_lines(self):
+        path = os.path.join(self.data, xm.CHATLOG_NAME)
+        with open(path, "wb") as f:
+            f.write(("首行\r\n" + "茶" * 12000 + "\r\n  \n末行").encode())
+        self.assertEqual(xm._chatlog_tail(path, 2), ["茶" * 12000, "末行"])
+
+    def test_fresh_shared_context_outlasts_old_chatlog(self):
+        lines = [str(i) + "聊天" * 90 for i in range(12)]
+        with open(os.path.join(self.data, xm.CHATLOG_NAME), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        shared = "主聊天刚确认了周五的行程。" * 12
+        with open(os.path.join(self.state, "shared-context.md"), "w", encoding="utf-8") as f:
+            f.write(shared)
+        ctx = xm.build_compressed_context(self.state, self.data, "聊聊天")
+        self.assertEqual(ctx["shared_context_status"], "fresh")
+        self.assertEqual(ctx["shared_context"], shared)
+        self.assertEqual(ctx["recent_chatlog"][-2:], lines[-2:])
+        self.assertLessEqual(ctx["compression"]["compressed_chars"], 1000)
+
+    def test_empty_history_with_oversized_shared_context(self):
+        with open(os.path.join(self.state, "shared-context.md"), "w", encoding="utf-8") as f:
+            f.write("同步内容" * 500)
+        ctx = xm.build_compressed_context(self.state, self.data, "你好")
+        self.assertEqual(ctx["recent_chatlog"], [])
+        self.assertTrue(ctx["shared_context"].startswith("同步内容"))
+        self.assertLessEqual(ctx["compression"]["compressed_chars"], 300)
+
+    def test_small_budget_and_single_store_read(self):
+        with open(os.path.join(self.data, xm.CHATLOG_NAME), "w", encoding="utf-8") as f:
+            f.write(("聊天" * 130 + "\n") * 12)
+        with open(os.path.join(self.state, "shared-context.md"), "w", encoding="utf-8") as f:
+            f.write("共享" * 500)
+        xm._atomic_json_write(os.path.join(self.state, xm.MEMORY_SUMMARY_NAME),
+                              {"summary": "摘" * 203})
+        xm.record_turn(self.state, self.data, "我喜欢喝乌龙茶")
+        with mock.patch.object(xm, "_load_store_locked", wraps=xm._load_store_locked) as load:
+            ctx = xm.build_compressed_context(self.state, self.data, "乌龙茶", char_budget=300)
+        self.assertEqual(load.call_count, 1)
+        self.assertLessEqual(ctx["compression"]["compressed_chars"], 300)
+        self.assertEqual(len(ctx["recent_chatlog"]), 2)
+        self.assertTrue(ctx["shared_context"].startswith("共享"))
+        self.assertIn("乌龙茶", ctx["relevant_memories"][0]["content"])
+        for query in ("", "你好！"):
+            ctx = xm.build_compressed_context(self.state, self.data, query, char_budget=5000)
+            self.assertEqual(ctx["relevant_memories"], [])
+            self.assertTrue(ctx["pinned_profile"])
+            self.assertEqual(len(ctx["recent_chatlog"]), 2 if query else 12)
+
+    def test_latest_clarification_survives_long_quote(self):
+        q = xq._batch_query([{"text": "看这里", "quoted_text": "旧" * 900},
+                             {"text": "背景" * 500 + "实际问的是周五预算"}])
+        self.assertIn("周五预算", q)
+        self.assertLessEqual(len(q), 500)
+
     def test_tokenization_entities_and_secret_filter(self):
         toks = xm.tokenize("把 xiaodou_memory.py 的压缩预算设成 3200")
         self.assertIn("xiaodou_memory.py", toks)
@@ -439,6 +654,28 @@ class DaemonLlmMemoryIntegrationTest(unittest.TestCase):
         daemon.HISTORY_FILE = self.orig_hist_file
         daemon._history = self.orig_hist_cache
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_llm_timings_and_dynamic_window(self):
+        with mock.patch.dict(os.environ, {"ILINK_HOOK_STATE_DIR": self.tmp}), \
+                mock.patch.object(daemon.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, "", "")):
+            daemon._history = {"u": [{"role": "user", "content": "旧" * 500}] * 6}
+            daemon.handle_burst([{"from_user_id": "u", "text": "你好", "context_token": "t",
+                                  "message_id": "1"}], llm=True)
+        messages = self.requests[-1]["messages"]
+        self.assertLessEqual(sum(len(m["content"]) for m in messages[1:-1]), 300)
+        self.assertEqual(messages[-1]["content"], "你好")
+        stats = xq.latency.report(self.tmp, mode="llm")
+        self.assertEqual(stats["samples"], 1)
+        self.assertIn("model", stats["ms"])
+
+    def test_llm_does_not_inject_another_senders_summary(self):
+        with mock.patch.dict(os.environ, {"ILINK_HOOK_STATE_DIR": self.tmp}):
+            daemon.llm_reply("owner1", "我喜欢喝黑咖啡")
+            xm.compact_context(self.tmp, self.tmp, user_id="owner1", force=True)
+            self.assertIn("黑咖啡", xm.load_summary(self.tmp)["summary"])
+            daemon.llm_reply("owner2", "我喜欢喝什么咖啡？")
+        self.assertNotIn("黑咖啡", str(self.requests[-1]["messages"]))
 
     def test_llm_reply_windows_history_and_injects_mem0_memories(self):
         with mock.patch.dict(os.environ, {

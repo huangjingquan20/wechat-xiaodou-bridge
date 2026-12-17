@@ -3528,7 +3528,12 @@ def _newest_backup(target):
              if n.startswith(base) and os.path.isfile(os.path.join(d, n))]
     if not cands:
         return None
-    return max(cands, key=lambda p: os.stat(p).st_mtime)
+    # Coarse filesystem timestamps can tie on consecutive rollbacks.
+    return max(cands, key=lambda p: (
+        os.stat(p).st_mtime_ns,
+        os.path.basename(p).startswith(base + "pre-rollback-"),
+        p,
+    ))
 
 
 def cmd_rollback(hook_dir=None, script_path=None):
@@ -3572,7 +3577,7 @@ def cmd_rollback(hook_dir=None, script_path=None):
     for kind, target, backup, content in plan:
         if os.path.exists(target):
             _copy_file(target,
-                       target + f".bak-pre-rollback-{int(time.time())}")
+                       target + f".bak-pre-rollback-{time.time_ns()}")
         tmp = target + f".tmp-rollback-{os.getpid()}"
         try:
             mode = os.stat(target).st_mode & 0o777

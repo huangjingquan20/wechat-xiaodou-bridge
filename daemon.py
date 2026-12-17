@@ -80,6 +80,10 @@ except ImportError:  # non-Unix platforms have no flock; see below
     fcntl = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+try:
+    from examples.xiaodou import xiaodou_latency as latency
+except ImportError:  # standalone daemon without the Xiaodou examples
+    latency = None
 MERGE_WINDOW = float(os.environ.get("MERGE_WINDOW", "25"))
 
 # Shared driver lock (daemon vs. the Muse hook driver). Previously the
@@ -307,6 +311,8 @@ def collect_burst(first_msgs, first_commits, merge_window=None):
     def _fresh(batch):
         out = []
         for m in batch:
+            if latency and isinstance(m, dict):
+                m = dict(m, _received_ms=latency.now_ms())
             mid = m.get("message_id") if isinstance(m, dict) else None
             if mid is None:
                 out.append(m)
@@ -393,8 +399,10 @@ def handle_burst(msgs, echo=False, llm=False):
         if not (echo or llm):
             continue
         ctx = items[-1]["context_token"]  # always reply with the latest ctx
+        timings = {}
         if llm:
-            reply = llm_reply(user, user_joined)
+            started = time.time_ns() // 1_000_000
+            reply = llm_reply(user, user_joined, timings=timings)
         else:
             reply = "收到：" + user_joined
         _typing(user, "start")  # show "typing..." while the reply goes out
@@ -410,10 +418,24 @@ def handle_burst(msgs, echo=False, llm=False):
             first_id = items[0].get("message_id")
             if first_id is not None:
                 send_args += ["--key", str(first_id)]
-            r = subprocess.run(
-                send_args, input=reply, text=True, timeout=120,
-                capture_output=True,
-            )
+            send_start = time.time_ns() // 1_000_000
+            r = None
+            try:
+                r = subprocess.run(
+                    send_args, input=reply, text=True, timeout=120,
+                    capture_output=True,
+                )
+            finally:
+                if llm and latency and (r is None or "SEND_ALREADY_SENT" not in (r.stdout or "")):
+                    end = latency.now_ms()
+                    received = items[0].get("_received_ms", started)
+                    latency.record(
+                        _memory_state_dir(), "llm",
+                        r is not None and r.returncode == 0 and not timings.get("error"),
+                        merge=started-received, context=timings.get("context"),
+                        model=timings.get("model"), send=end-send_start, total=end-received,
+                        processing=max(0, send_start-started-timings.get("model", 0)
+                                       -timings.get("context", 0)))
             if r.returncode != 0:
                 detail = ((r.stdout or "") + (r.stderr or "")).strip()[:200]
                 raise RuntimeError(
@@ -510,8 +532,9 @@ def _save_history():
         print(f"[llm] could not persist history: {e}", flush=True)
 
 
-def llm_reply(user, text):
+def llm_reply(user, text, timings=None):
     """Send one user turn to the LLM with Mem0-compressed history/memory."""
+    before_context = time.perf_counter()
     history = _load_history()
     hist = history.setdefault(user, [])
     mem = _get_memory_module()
@@ -524,7 +547,7 @@ def llm_reply(user, text):
         msg_cap = _int_env("LLM_MSG_MAX_CHARS", 600, minimum=80)
         try:
             if len(hist) > recent_limit and not mem.list_memories(
-                mstate, user_id=user, limit=1
+                mstate, user_id=user, limit=1, include_deleted=True
             ):
                 older = hist[:-recent_limit]
                 seed_ops = []
@@ -534,26 +557,32 @@ def llm_reply(user, text):
                     seed_ops.extend(mem.extract_candidate_facts(u_msg, b_msg))
                 if seed_ops:
                     mem.ingest_memory_ops(mstate, seed_ops, user_id=user, source="llm_seed")
-            sum_data = mem.load_summary(mstate)
-            rolling = str(sum_data.get("summary") or "").strip()
-            hits = mem.search_memories(mstate, text, user_id=user, top_k=6)
-            extra = []
-            if rolling:
-                extra.append(f"[历史摘要] {rolling}")
-            if hits:
-                mem_lines = "\n".join(f"- {h['content']}" for h in hits)
-                extra.append(f"[长期记忆]\n{mem_lines}")
-            if extra:
-                sys_prompt = LLM_SYSTEM_PROMPT + "\n\n" + "\n\n".join(extra)
+            # The rolling summary is shared across senders. Use only this
+            # sender's history and live memories in direct LLM requests.
+            profile, budget = mem.context_policy(text)
+            if profile == "greeting":
+                recent_limit = 2
+            else:
+                hits = mem.search_memories(mstate, text, user_id=user, top_k=6)
+                for hit in hits:
+                    prefix = "\n\n[长期记忆]" if sys_prompt == LLM_SYSTEM_PROMPT else ""
+                    line = prefix + "\n- " + hit["content"]
+                    if len(sys_prompt) - len(LLM_SYSTEM_PROMPT) + len(line) <= budget // 2:
+                        sys_prompt += line
         except Exception:
-            pass
-        recent_hist = [
-            {
-                "role": m.get("role", "user"),
-                "content": str(m.get("content") or "")[:msg_cap],
-            }
-            for m in hist[-recent_limit:]
-        ]
+            budget = mem.get_ctx_char_budget()
+        remaining = budget - (len(sys_prompt) - len(LLM_SYSTEM_PROMPT))
+        recent_hist = []
+        for m in reversed(hist[-recent_limit:]):
+            if remaining <= 0:
+                break
+            cap = min(msg_cap, remaining)
+            if not recent_hist and len(hist) >= 2:
+                cap = min(cap, remaining // 2)
+            content = str(m.get("content") or "")[:cap]
+            recent_hist.append({"role": m.get("role", "user"), "content": content})
+            remaining -= len(content)
+        recent_hist.reverse()
 
     messages = (
         [{"role": "system", "content": sys_prompt}]
@@ -569,13 +598,21 @@ def llm_reply(user, text):
         },
         method="POST",
     )
+    before_model = time.perf_counter()
+    if timings is not None:
+        timings["context"] = (before_model - before_context) * 1000
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read())
         reply = data["choices"][0]["message"]["content"].strip()
     except Exception as e:  # network error, bad key, unexpected payload...
+        if timings is not None:
+            timings["error"] = True
         print(f"[llm] request failed: {e}", flush=True)
         return "（LLM 调用失败，看一下 daemon 的日志）"
+    finally:
+        if timings is not None:
+            timings["model"] = (time.perf_counter() - before_model) * 1000
     hist += [
         {"role": "user", "content": text},
         {"role": "assistant", "content": reply},
@@ -708,6 +745,9 @@ def enqueue_pending_msgs(state_dir, ddir, new_msgs):
     """Atomically append new_msgs into state_dir/ilink-pending.json under lock."""
     if not new_msgs:
         return 0
+    if latency:
+        received = latency.now_ms()
+        new_msgs = [dict(msg, _received_ms=received) for msg in new_msgs]
     pending_path = os.path.join(state_dir, PENDING_NAME)
     with queue_lock(state_dir):
         existing, _ = _read_queue_strict(pending_path, ddir=ddir)

@@ -32,6 +32,11 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 try:
+    import xiaodou_latency as latency
+except ImportError:  # Standalone copies can still claim and send messages.
+    latency = None
+
+try:
     import xiaodou_memory as xm
 except Exception:  # fallback if standalone copy omits sibling module
     xm = None
@@ -143,7 +148,8 @@ def _append_poll_log(ddir, line):
         pass
 
 
-def _read_queue_strict(path, ddir=None, label="PENDING_CORRUPT", quarantine=True):
+def _read_queue_strict(path, ddir=None, label="PENDING_CORRUPT", quarantine=True,
+                       timing=None):
     if not os.path.exists(path) or os.path.getsize(path) == 0:
         return [], False
     try:
@@ -163,6 +169,8 @@ def _read_queue_strict(path, ddir=None, label="PENDING_CORRUPT", quarantine=True
             except OSError:
                 pass
         return [], True
+    if timing is not None and isinstance(data.get("timing"), dict):
+        timing.update(data["timing"])
     return data["msgs"], False
 
 
@@ -352,7 +360,8 @@ def _summarize_batch(msgs):
         "from_user_id": from_uid,
         "first_message_id": first_mid,
         "latest_context_token": latest_ctx,
-        "msgs": msgs,
+        "msgs": [{k: v for k, v in m.items() if k != "_received_ms"}
+                 if isinstance(m, dict) else m for m in msgs],
     }
 
 
@@ -430,7 +439,10 @@ def claim_pending(state_dir, ddir, now=None):
         msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
         if not msgs:
             return {"claimed": False, "reason": "empty"}
-        _atomic_json_write(proc_path, {"msgs": msgs})
+        processing = {"msgs": msgs}
+        if latency:
+            processing["timing"] = {"claimed": latency.now_ms()}
+        _atomic_json_write(proc_path, processing)
         _touch_file(proc_path)
         try:
             os.remove(pending_path)
@@ -456,11 +468,12 @@ def recheck_and_merge(state_dir, ddir):
         new_msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
         if not new_msgs:
             return {"has_new": False, "new_count": 0}
+        timing = {}
         proc_msgs, _ = _read_queue_strict(
-            proc_path, ddir=ddir, label="PROCESSING_CORRUPT"
+            proc_path, ddir=ddir, label="PROCESSING_CORRUPT", timing=timing
         )
         merged = _merge_msgs(proc_msgs, new_msgs)
-        _atomic_json_write(proc_path, {"msgs": merged})
+        _atomic_json_write(proc_path, {"msgs": merged, "timing": timing})
         _touch_file(proc_path)
         try:
             os.remove(pending_path)
@@ -469,7 +482,7 @@ def recheck_and_merge(state_dir, ddir):
     summary = _summarize_batch(merged)
     summary["has_new"] = True
     summary["new_count"] = len(new_msgs)
-    summary["new_msgs"] = new_msgs
+    summary["new_msgs"] = _summarize_batch(new_msgs)["msgs"]
     return summary
 
 
@@ -613,6 +626,18 @@ def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
     return out
 
 
+def _batch_query(msgs):
+    """Prioritize the latest clarification over long quotes and attachments."""
+    parts = []
+    for key in ("text", "quoted_text", "file_name"):
+        for msg in reversed(msgs):
+            if isinstance(msg, dict):
+                value = str(msg.get(key) or "").strip()
+                if value:
+                    parts.append(value if len(value) <= 250 else value[:100] + " " + value[-149:])
+    return " ".join(parts)[:500]
+
+
 def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
                 shared_max_age_hours=6, now=None):
     cur_now = int(time.time()) if now is None else int(now)
@@ -658,15 +683,8 @@ def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
                 a.get("kind") == "stuck_alert" for a in alerts
             ):
                 alerts.append(batch["stuck_alert"])
-            query_parts = []
-            for m in batch.get("msgs") or []:
-                if not isinstance(m, dict):
-                    continue
-                for key in ("text", "quoted_text", "file_name"):
-                    val = str(m.get(key) or "").strip()
-                    if val:
-                        query_parts.append(val)
-            query_text = " ".join(query_parts)[:500]
+            context_start = time.perf_counter()
+            query_text = _batch_query(batch.get("msgs") or [])
             if xm is not None and xm.is_memory_enabled():
                 xm.reset_warm_session(state_dir, now=cur_now)
             ctx = load_cold_context(
@@ -676,6 +694,14 @@ def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
                 query=query_text,
                 now=cur_now,
             )
+            if latency:
+                context_ms = (time.perf_counter() - context_start) * 1000
+                with contextlib.suppress(OSError), queue_lock(state_dir):
+                    timing = {}
+                    msgs, _ = _read_queue_strict(proc_path, quarantine=False, timing=timing)
+                    if msgs and _summarize_batch(msgs)["first_message_id"] == batch["first_message_id"]:
+                        timing["context"] = round(context_ms, 2)
+                        _atomic_json_write(proc_path, {"msgs": msgs, "timing": timing})
             return {
                 "action": "work",
                 "claimed": True,
@@ -903,6 +929,25 @@ def evaluate_monitor_check(state_dir, ddir, offline=False, now=None,
     return decision, dedup_reasons, details
 
 
+def _record_send(state_dir, args, start, end, ok):
+    timing = {}
+    msgs, _ = _read_queue_strict(os.path.join(state_dir, PROCESSING_NAME),
+                                 quarantine=False, timing=timing)
+    batch = _summarize_batch(msgs)
+    mid = batch["first_message_id"]
+    if not mid or args.key not in (mid, mid + "-1") or args.to != batch["from_user_id"]:
+        return
+    claimed = timing.get("claimed")
+    if not claimed:
+        return
+    received = msgs[0].get("_received_ms")
+    context = timing.get("context")
+    latency.record(state_dir, "cold" if context is not None else "warm", ok,
+                   queue=claimed-received if received else None, context=context,
+                   processing=max(0, start-claimed-(context or 0)), send=end-start,
+                   total=end-received if received else None)
+
+
 def cmd_send(args):
     text = args.text if args.text is not None else sys.stdin.read()
     stripped = text.strip()
@@ -919,8 +964,16 @@ def cmd_send(args):
         sys.executable, get_client_path(), "send",
         args.to, args.ctx, "-", "--key", args.key,
     ]
-    r = subprocess.run(cmd, input=text, text=True, capture_output=True,
-                       timeout=120, env=env)
+    start = latency.now_ms() if latency else None
+    r = None
+    try:
+        r = subprocess.run(cmd, input=text, text=True, capture_output=True,
+                           timeout=120, env=env)
+    finally:
+        if latency and (r is None or "SEND_ALREADY_SENT" not in (r.stdout or "")):
+            with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+                _record_send(get_state_dir(), args, start, latency.now_ms(),
+                             r is not None and r.returncode == 0)
     if r.stdout:
         sys.stdout.write(r.stdout)
     if r.stderr:
@@ -954,6 +1007,9 @@ def main(argv=None):
     sub.add_parser("claim", help="Atomically claim pending -> processing")
     sub.add_parser("touch", help="Refresh processing lease timestamp")
     sub.add_parser("recheck", help="Merge newly arrived pending msgs into processing")
+    p_latency = sub.add_parser("latency", help="Local first-reply timing percentiles in ms")
+    p_latency.add_argument("--limit", type=int, default=100)
+    p_latency.add_argument("--mode", choices=("cold", "warm", "llm"))
 
     p_ctx = sub.add_parser("context", help="Read Mem0-compressed cold-start context")
     p_ctx.add_argument("--chatlog-lines", type=int, default=30)
@@ -1013,6 +1069,12 @@ def main(argv=None):
     state_dir = get_state_dir()
     ddir = get_data_dir()
 
+    if args.cmd == "latency":
+        if latency is None:
+            print(json.dumps({"available": False, "reason": "xiaodou_latency unavailable"}))
+            return 1
+        print(json.dumps(latency.report(state_dir, args.limit, args.mode)))
+        return 0
     if args.cmd == "check":
         return cmd_check(args)
     if args.cmd == "claim":

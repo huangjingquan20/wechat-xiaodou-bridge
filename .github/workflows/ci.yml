@@ -21,7 +21,7 @@ jobs:
         run: pip install cryptography
       - name: Byte-compile Python modules and check shell scripts
         run: |
-          python -m py_compile ilink.py daemon.py examples/xiaodou/xiaodou_memory.py examples/xiaodou/xiaodou_queue.py examples/xiaodou/xiaodou-qrcode.py examples/xiaodou/xiaodou_onboard.py
+          python -m py_compile ilink.py daemon.py examples/xiaodou/*.py
           for f in examples/xiaodou/*.sh; do bash -n "$f"; done
       - name: Run the test suite
         run: python -m unittest discover -s tests -v

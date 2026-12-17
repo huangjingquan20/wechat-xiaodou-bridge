@@ -81,8 +81,13 @@ class RollbackTests(unittest.TestCase):
                          "x = 1\n")
 
     def test_second_rollback_returns_to_pre_first_state(self):
-        self._backup(self.script, "x = 2\n", ".bak-v1.0.0")
+        original = self._backup(self.script, "x = 2\n", ".bak-v1.0.0")
         self._run(script_path=self.script)
+        # Simulate a filesystem where the backup timestamps tie.
+        for name in os.listdir(self.script_dir):
+            if name.startswith("ilink.py.bak-pre-rollback-"):
+                stamp = os.stat(os.path.join(self.script_dir, name)).st_mtime_ns
+                os.utime(original, ns=(stamp, stamp))
         rc, out = self._run(script_path=self.script)
         self.assertEqual(rc, 0)
         self.assertEqual(self._read(self.script), "x = 1\n")

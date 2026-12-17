@@ -33,9 +33,9 @@
   小豆本体思考 & 回复（发前 recheck 合并连发 -> send --key -> complete 记 chatlog）
                          │
                          ▼
-  xiaodou-warm-wait.sh（10 分钟分段热态：每段 200s < 300s，CONTINUE_WAIT + --continue 续接）
-    · NEW_MESSAGES  -> 跳过重读上下文，直接 claim 秒回（5–15s）并重置 10 分钟
-    · CONTINUE_WAIT -> 立即带 --continue 续接当前 10 分钟倒计时
+  xiaodou-warm-wait.sh（50 分钟分段热态：每段 200s < 300s，CONTINUE_WAIT + --continue 续接）
+    · NEW_MESSAGES  -> 跳过重读上下文，直接 claim 秒回（5–15s）并重置 50 分钟
+    · CONTINUE_WAIT -> 立即带 --continue 续接当前 50 分钟倒计时
     · IDLE_TIMEOUT / TOTAL_CAP -> 安静退出
 ```
 
@@ -43,7 +43,7 @@
 
 1. **收信零阻塞**：`daemon.py --queue-only` 收到消息 **< 1 秒**即写入 `state/ilink-pending.json` 并立刻点亮微信“正在输入...”，不做 25 秒阻塞合并（连发合并由小豆发前 `recheck` 完成）。
 2. **合法错峰接力（`ILINK_CRON_WAIT_SECS=240`）**：每条 1 小时 Cron 间隔严格为 `3600s` 完全合规；启动后 `xiaodou-check.sh` 持非阻塞 `ilink-cron-wait.lock` 前台轻守 `240s`（安全低于 `300s` Bash 上限），最多 12 条分 3 批渐进错峰（每 5 分钟一班）即可覆盖白天 ~80% 时段，消息落地 1 秒内认领，冷启动压进 **10–30 秒级**。
-3. **10 分钟分段热态守候（`ILINK_WARM_IDLE=600` / `ILINK_WARM_CALL_CAP=200`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **10 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，连续 3 段正好覆盖 10 分钟，单局总上限默认 30 分钟（`1800s`）。
+3. **50 分钟分段热态守候（`ILINK_WARM_IDLE=3000` / `ILINK_WARM_CALL_CAP=200` / `ILINK_WARM_TOTAL=3000`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **50 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，最多连续 15 段正好覆盖 50 分钟（已在小豆云电脑实测 15 轮 45 分钟不中断）。
 4. **Monitor 有未读消息立刻唤醒（`ILINK_MONITOR_PENDING_STALE_SECS=0`）**：`xiaodou-monitor.sh` 严格按小豆 Monitor 协议输出单行 UTF-8 JSON（`{"decision":"silent"|"wake","reason":"...","payload":{...}}`，`<= 16 KiB`）；每当巡检发现 `ilink-pending.json` 非空（且当前没有活跃热态 Worker 或正在处理的批次），立刻返回 `decision="wake"` + `reason="pending_messages"`，夜间与保底时段不再等 15 分钟积压阈值。
 5. **可选 3–8 秒全天候模式（`XIAODOU_RECEIVER_MODE=llm`）**：在 `.env.xiaodou` 设置 `XIAODOU_RECEIVER_MODE=llm` 与 `LLM_API_KEY` 并执行 `xiaodou-receiver.sh restart`，即可全天秒回并自动把对话写进 `chatlog.md`，同时继续由 `xiaodou-monitor.sh` 每小时保活巡检。
 
@@ -56,10 +56,12 @@
 | `xiaodou-onboard.sh` / `xiaodou_onboard.py` | 非阻塞扫码登录 + 自动串联 600s Owner 绑定，1~2 秒返回本地二维码图不卡 Bash 超时 |
 | `xiaodou-receiver.sh` | 管理后台收信进程（支持 `XIAODOU_RECEIVER_MODE=queue\|llm`，`ensure`/`start`/`stop`/`restart`/`status`） |
 | `xiaodou-check.sh` | Cron / 手动巡检入口（自动保活收信 + 一步认领与上下文加载，支持 `--no-wait`） |
-| `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认 1s 轮询、10 分钟空闲 `600s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
+| `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认 1s 轮询、50 分钟空闲 `3000s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
 | `xiaodou-monitor.sh` | 1 小时 `Monitor` 严格只读巡检脚本（不留常驻子进程，输出单行 JSON `{"decision":"silent"|"wake",...}`） |
 | `xiaodou_queue.py` | 原子队列、锁、发前连发合并、安全发送、聊天落盘与共享记忆 CLI（纯 Python 标准库） |
+| `xiaodou_latency.py` | 本地记录文本首回复的分段耗时并计算分位数。缺少此模块时仍可认领和发送消息 |
 | `xiaodou_memory.py` | 内置零依赖 **Mem0 风格上下文压缩与长期记忆引擎**（`ADD`/`UPDATE`/`DELETE`/`NOOP` 整合、BM25+实体混合检索、滚动摘要与热聊换轮控制） |
+| `xiaodou_latency.py` | 本地回复分段耗时统计（仅记最近 500 条毫秒分布与状态，不落盘消息与 Token） |
 | `xiaodou-qrcode.py` | 扫码助手：当接口只返回 `QR_URL` 时自动尝试落盘本地 `qrcode.png` 供小豆发图展示 |
 
 ## Mem0 风格上下文压缩与自动触发节点
@@ -71,7 +73,23 @@
 | **1. 冷启动认领时** | `xiaodou-check.sh` / `check --auto-claim` | 根据来信内容做 **BM25（含中文二元词）+ 中文同义词簇 + 实体匹配 + 时间重要度衰减** 混合检索（含相关性硬门槛：无关问题严格返回 `[]` 绝不硬凑，如遇口语同义漏检由 `AGENTS.md` 自动回退 `memory list` 全量兜底），输出严格控制在 `3200` 字符内的压缩上下文（`relevant_memories` + `rolling_summary` + 最近 `6` 轮裁剪流水） |
 | **2. 回复收尾与阈值压缩** | 每次 `complete` 后；且满足 **未压缩满 `8` 轮 / 未压缩流水 ≥ `4000` 字 / 活跃记忆 ≥ `80` 条** 任一条件 | 过滤密码/Token，归一化+包含去重，按互斥槽位跨分类覆盖旧偏好并对临时待办标记 `expires_at` 自动归档过期项，同时生成滚动摘要、合并近义重复、裁剪低分记忆 |
 | **3. 热态长聊自动换轮** | 单轮热态会话累计达 **`10` 轮** 或 **`12000` 字符** | 强制完成一次摘要压缩并清除 `ilink-warm.json`，返回 `warm_handoff=true` 通知小豆结束本轮长会话，下一条微信以紧凑记忆全新冷启动（若尚有未处理 `pending` 会智能延后到清完队列再换轮） |
-| **4. `--llm` 秒回模式 & 月度运维** | 每轮 `daemon.py --llm` 调用；或每月 1 日维护 Cron | 自动把长期记忆+滚动摘要拼入 system prompt，近期历史仅保留最后 `6` 条并按 `600` 字/条裁剪；维护 Cron 额外执行 `memory compact --force` |
+| **4. `--llm` 秒回模式 & 月度运维** | 每轮 `daemon.py --llm` 调用；或每月 1 日维护 Cron | 只注入当前发信人的命中记忆和近期历史，跳过跨用户共享的摘要。近期历史默认保留最后 `6` 条，每条最多 `600` 字。维护 Cron 额外执行 `memory compact --force` |
+
+冷启动只从日志末尾读取所需行数。“你好”“在吗”等独立问候只带最近两行，“好的”等承接上文的回复和无文字消息保留常规窗口。空查询和纯寒暄最多附带两条置顶档案。多条连发时优先检索最新正文，再考虑引用和文件名。检索词的裁剪不影响原始消息。
+
+字符预算统计近期对话、记忆正文、摘要和共享上下文，不包含本次来信、JSON 字段名和元数据。历史摘要只带回近期话题，长期事实以当前有效的检索结果为准。删除记忆不会删除原始聊天记录。
+
+冷启动超出预算时优先移除较早的聊天记录，再裁剪滚动摘要。对 6 小时内的共享上下文，至少保留其前缀，长度取原文长度和预算三分之一中的较小值。空间足够时可保留更多。过期快照仍会跳过。
+
+填写 `complete` 的 `events` 时，请列全这轮要保留的变化。有明确事件时以事件为准。空数组才会触发用户陈述的自动提取，常见疑问句和机器人回复会被跳过。压缩旧日志时不再重新写入历史事实。
+
+### 动态上下文和语义检索
+
+冷启动和独立 LLM 模式按消息内容选择历史预算。独立问候最多 300 字，普通聊天 1000 字，回忆类问题 2000 字，长文、复杂工作和空查询使用 `ILINK_CTX_CHAR_BUDGET` 上限（默认 3200）。所有档位都受上限约束。队列热聊沿用已加载的上下文。可设置 `ILINK_DYNAMIC_CONTEXT=0` 固定使用上限。
+
+内置检索把通勤、饮食、住址等常见意图编码为稀疏概念向量，按余弦相似度与 BM25、实体等信号共同排序。例如“上班都怎么去”可以匹配“我平时坐地铁”。`memory search` 输出中的 `semantic_score` 表示相似度，不表示事实可信度。未覆盖的表达仍可能漏检。`ILINK_SEMANTIC_SEARCH=0` 可关闭向量部分。
+
+可选的通用句向量扩展需要已安装 `sentence-transformers`，并把 `ILINK_EMBEDDING_MODEL_DIR` 指向可信、完整、支持中文的本地模型目录。只从本地加载，禁用远程代码。加载失败、中文分词异常或无关探针相似度过高时继续使用内置检索。独立 LLM 进程会复用模型，队列冷启动每次会重新加载，建议先比较耗时再决定是否启用。
 
 常用记忆命令（先 `source examples/xiaodou/env.sh`）：
 
@@ -83,6 +101,32 @@ python3 examples/xiaodou/xiaodou_queue.py memory add "主人每周五下午4点�
 python3 examples/xiaodou/xiaodou_queue.py memory delete <mem-id>
 python3 examples/xiaodou/xiaodou_queue.py memory compact --force
 ```
+
+## 回复耗时分析
+
+在仓库根目录运行。默认查看最近 100 条，最多保留 500 条。以下命令均只读，不会发送微信。
+
+```bash
+source examples/xiaodou/env.sh
+python3 examples/xiaodou/xiaodou_queue.py latency
+python3 examples/xiaodou/xiaodou_queue.py latency --mode cold --limit 500
+python3 examples/xiaodou/xiaodou_queue.py latency --mode warm
+python3 examples/xiaodou/xiaodou_queue.py latency --mode llm
+```
+
+按模式查看 `slowest_by_mean` 和各阶段的平均值、P50（中位数）、P95（95% 的样本不超过该值），单位毫秒。`samples` 包括失败样本，耗时分布只统计成功样本，各阶段的 `n` 是可用样本数。
+
+| 阶段 | 如何解读 |
+|---|---|
+| `queue` | 队列接收消息到认领，包含等待调度的时间 |
+| `merge` | 独立 LLM 收到消息到开始处理，包含连发等待和前序用户处理 |
+| `context` | 冷启动加载上下文，或独立 LLM 组装请求 |
+| `processing` | 除上下文和独立模型请求以外的处理时间。队列模式包含小豆思考、工具调用、复查和进程启动 |
+| `model` | 仅独立 LLM 模式能单独测量模型请求时间 |
+| `send` | 文本发送命令执行时间 |
+| `total` | 桥接收到本批首条消息到首条文本发送命令返回，不含接收前的网络延迟和微信客户端显示时间 |
+
+队列模式按约定的消息键或第一个气泡的 `-1` 键计时。跳过重复发送、主动推送和媒体发送。统计文件 `$ILINK_HOOK_STATE_DIR/reply-latency.json` 只记录时间、模式、成功状态和分段耗时。写入失败时放弃该样本。设置 `ILINK_LATENCY_ENABLED=0` 可停止保存统计。
 
 ## 常用配置（`.env.xiaodou`）
 
@@ -106,16 +150,24 @@ ILINK_MONITOR_PENDING_STALE_SECS=0
 # Cron 前台接力守候秒数（默认 240s < 300s 超时；传 --no-wait 可临时覆盖为 0）
 ILINK_CRON_WAIT_SECS=240
 
-# 热态守候参数（10 分钟空闲，每段 200s 安全低于 300s Bash 上限）
-ILINK_WARM_IDLE=600
+# 热态守候参数（50 分钟待机，每段 200s 安全低于 300s Bash 上限）
+ILINK_WARM_IDLE=3000
 ILINK_WARM_CALL_CAP=200
-ILINK_WARM_TOTAL=1800
+ILINK_WARM_TOTAL=3000
 ILINK_WARM_POLL=1
 
 # Mem0 风格上下文压缩与长期记忆调优
 ILINK_MEMORY_ENABLED=1               # 设为 0 可关闭压缩回退为原始流水
 XIAODOU_MEMORY_ENGINE=builtin        # builtin（默认零依赖）| mem0（可选桥接官方 mem0ai SDK）
+ILINK_DYNAMIC_CONTEXT=1              # 1 按来信动态选 300/1000/2000/3200 预算；0 固定上限
+ILINK_SEMANTIC_SEARCH=1              # 1 启用概念向量语义排序；0 仅 BM25+同义词+实体
+ILINK_EMBEDDING_MODEL_DIR=""         # 可选本地可信句向量模型目录（留空仅用内置向量）
+ILINK_LATENCY_ENABLED=1              # 1 记录本地首条回复耗时分布；0 停用
 ILINK_CTX_CHAR_BUDGET=3200           # 冷启动压缩上下文字符预算
+ILINK_DYNAMIC_CONTEXT=1              # 设为 0 固定使用预算上限
+ILINK_SEMANTIC_SEARCH=1              # 设为 0 关闭概念向量和句向量检索
+ILINK_EMBEDDING_MODEL_DIR=""          # 可选本地中文句向量模型目录，留空使用内置概念向量
+ILINK_LATENCY_ENABLED=1              # 设为 0 停止保存新的回复耗时统计
 ILINK_RECENT_TURNS=6                 # 保留最近完整对话轮数（12 行）
 ILINK_CHATLOG_LINE_MAX_CHARS=240     # 单行聊天记录最大裁剪字符
 ILINK_MEMORY_TOP_K=8                 # 每次检索最多注入长期记忆条数

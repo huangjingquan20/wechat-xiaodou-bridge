@@ -110,6 +110,39 @@ def _write_status(state_dir, payload):
     _atomic_write_json(os.path.join(state_dir, ONBOARD_STATUS_NAME), payload)
 
 
+def _clear_stale_token_alert(ddir):
+    """Clear pre-scan token_expired markers after a fresh QR login/bind."""
+    try:
+        os.remove(os.path.join(ddir, "rescan-needed"))
+    except OSError:
+        pass
+    alert_path = os.path.join(ddir, "alert-state.json")
+    data = _load_json(alert_path)
+    if data and (int(data.get("exp_since") or 0) > 0 or int(data.get("exp_last") or 0) > 0):
+        data["exp_since"] = 0
+        data["exp_last"] = 0
+        try:
+            _atomic_write_json(alert_path, data)
+        except OSError:
+            pass
+
+
+def _ensure_receiver_started(state_dir, ddir):
+    """Best-effort auto-start of resident receiver right after onboarding completes."""
+    if os.environ.get("ILINK_ONBOARD_NO_AUTO_START") == "1":
+        return None
+    recv_sh = os.path.join(SCRIPT_DIR, "xiaodou-receiver.sh")
+    try:
+        r = subprocess.run(
+            ["bash", recv_sh, "ensure"],
+            capture_output=True, text=True, timeout=15,
+            env=_sub_env(state_dir, ddir),
+        )
+        return (r.stdout or "").strip() or (r.stderr or "").strip()
+    except Exception as e:
+        return f"RECEIVER_AUTO_START_WARN:{type(e).__name__}: {e}"
+
+
 def run_worker(args):
     state_dir = get_state_dir()
     ddir = get_data_dir()
@@ -133,9 +166,13 @@ def run_worker(args):
     def _run_bind_step():
         owner = _has_owner(ddir)
         if owner and not os.path.exists(os.path.join(ddir, "bind_state.json")):
+            _clear_stale_token_alert(ddir)
+            recv_note = _ensure_receiver_started(state_dir, ddir)
             base["state"] = "DONE"
             base["owner_id"] = owner
             base["detail"] = f"ALREADY_BOUND:{owner}"
+            if recv_note:
+                base["receiver"] = recv_note
             _write_status(state_dir, base)
             return 0
 
@@ -168,9 +205,13 @@ def run_worker(args):
                     if ln.startswith("ALREADY_BOUND:"):
                         owner = ln.split(":", 1)[1].strip()
                         break
+            _clear_stale_token_alert(ddir)
+            recv_note = _ensure_receiver_started(state_dir, ddir)
             base["state"] = "DONE"
             base["owner_id"] = owner
             base["detail"] = last or "BIND_OK"
+            if recv_note:
+                base["receiver"] = recv_note
             _write_status(state_dir, base)
             return 0
         if r.returncode == 3 or "BIND_TIMEOUT" in out:
@@ -213,7 +254,8 @@ def run_worker(args):
             _write_status(state_dir, base)
             return 1
 
-        # Login succeeded! Automatically continue into owner binding.
+        # Login succeeded! Clear stale token-expiry markers and continue into owner binding.
+        _clear_stale_token_alert(ddir)
         return _run_bind_step()
     finally:
         try:

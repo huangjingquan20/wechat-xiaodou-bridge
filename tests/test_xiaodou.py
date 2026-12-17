@@ -500,6 +500,21 @@ class XiaodouQueueCliTest(unittest.TestCase):
         self.assertIn("pending_backlog", reasons)
         self.assertIn("token_expired", reasons)
 
+    def test_monitor_check_ignores_stale_token_expired_when_health_probe_valid(self):
+        with open(os.path.join(self.data, "alert-state.json"), "w", encoding="utf-8") as f:
+            json.dump({"exp_since": 1000, "exp_last": 1000}, f)
+        with mock.patch.object(
+            xq, "get_receiver_status",
+            return_value={"running": True, "lock_held": True, "stale": False},
+        ):
+            decision, reasons, details = xq.evaluate_monitor_check(
+                self.state, self.data, offline=True, now=5000,
+                health_runner=lambda: (0, "probe: token valid (getconfig OK)\nverdict: OK"),
+            )
+        self.assertEqual(decision, "silent")
+        self.assertEqual(reasons, [])
+        self.assertNotIn("token_expired_mins", details)
+
     def test_monitor_wakes_immediately_on_fresh_pending_unless_warm_or_processing(self):
         pend = os.path.join(self.state, "ilink-pending.json")
         with open(pend, "w", encoding="utf-8") as f:
@@ -833,12 +848,23 @@ class XiaodouShellScriptsTest(unittest.TestCase):
                 "        json.dump({'owner_id': 'owner-99', 'owner_ids': ['owner-99']}, out)\n"
                 "    print('BIND_OK:owner-99')\n"
                 "elif cmd == 'health':\n"
+                "    print('probe: token valid (getconfig OK)')\n"
                 "    print('verdict: OK')\n"
                 "    sys.exit(0)\n"
+                "elif cmd == 'poll':\n"
+                "    time.sleep(0.2)\n"
+                "    print(json.dumps({'msgs': [], 'commit': None}))\n"
             )
         os.chmod(fake_ilink, 0o755)
+        with open(os.path.join(self.data, "alert-state.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"exp_since": 12345, "exp_last": 12345}, f)
+        with open(os.path.join(self.data, "rescan-needed"), "w",
+                  encoding="utf-8") as f:
+            f.write("1")
         env = dict(self.env, ILINK_CLIENT=fake_ilink)
         onboard_sh = os.path.join(XIAODOU_DIR, "xiaodou-onboard.sh")
+        recv_sh = os.path.join(XIAODOU_DIR, "xiaodou-receiver.sh")
 
         try:
             # 1. Start returns quickly without blocking on login/bind.
@@ -865,14 +891,26 @@ class XiaodouShellScriptsTest(unittest.TestCase):
             self.assertEqual(final.get("state"), "DONE", final)
             self.assertEqual(final.get("owner_id"), "owner-99")
             self.assertTrue(final.get("has_session"))
+            # Stale token expiry markers must be cleared and receiver auto-started.
+            self.assertFalse(os.path.exists(os.path.join(self.data, "rescan-needed")))
+            with open(os.path.join(self.data, "alert-state.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f).get("exp_since"), 0)
+            rr = subprocess.run(["bash", recv_sh, "status"], env=env,
+                                capture_output=True, text=True, timeout=10)
+            self.assertEqual(rr.returncode, 0, rr.stdout + rr.stderr)
 
-            # 3. Calling start again with valid session+owner immediately returns DONE.
+            # 3. Calling start again with valid session+owner returns DONE and keeps receiver up.
             r2 = subprocess.run(["bash", onboard_sh, "start"], env=env,
                                 capture_output=True, text=True, timeout=15)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertIn("ONBOARD_STATE=DONE", r2.stdout)
+            rr2 = subprocess.run(["bash", recv_sh, "status"], env=env,
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(rr2.returncode, 0, rr2.stdout + rr2.stderr)
         finally:
             subprocess.run(["bash", onboard_sh, "stop"], env=env,
+                           capture_output=True, text=True, timeout=10)
+            subprocess.run(["bash", recv_sh, "stop"], env=env,
                            capture_output=True, text=True, timeout=10)
 
 

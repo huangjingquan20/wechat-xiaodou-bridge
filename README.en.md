@@ -21,7 +21,7 @@ Send this message to your Xiaodou assistant:
 Xiaodou follows [`AGENTS.md`](AGENTS.md) end-to-end:
 1. Clones this repository to persistent storage (`/home/user/wechat-xiaodou-bridge`) and runs `examples/xiaodou/xiaodou-setup.sh`.
 2. Runs non-blocking `examples/xiaodou/xiaodou-onboard.sh start`, renders a local `qrcode.png`, and shows it to you in chat.
-3. You scan the QR code in WeChat, send one message to the bot to bind as Owner, and reply "好了" — Xiaodou automatically starts the resident receiver (`daemon.py --queue-only`), sets up the hourly read-only Monitor (`poll_interval_secs=3600` — wakes immediately on unread messages with 0 idle token cost), and progressively configures staggered 1-hour daytime relay Crons (`0/5/10/.../55 0,7-23 * * *` under `Asia/Shanghai`, or `0-16,23` under `UTC`) with 240s relay checks and 50-minute segmented warm-wait.
+3. You scan the QR code in WeChat, send one message to the bot to bind as Owner, and reply "好了" — `xiaodou-onboard` clears any pre-scan token expiry flags, auto-starts the resident receiver (`daemon.py --queue-only`), and Xiaodou sets up the hourly read-only Monitor (`poll_interval_secs=3600` — wakes immediately on unread messages with 0 idle token cost) plus 4 staggered 1-hour daytime relay Crons (`0/15/30/45 0,7-23 * * *` under `Asia/Shanghai`, or `0-16,23` under `UTC`; optionally expandable to 8 or 12 Crons) with 240s relay checks and 50-minute segmented warm-wait.
 
 ## Architecture Highlights (Adapted to `minExecInterval=3600s`)
 

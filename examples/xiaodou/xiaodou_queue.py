@@ -961,6 +961,10 @@ def evaluate_monitor_check(state_dir, ddir, offline=False, now=None,
     try:
         hcode, hout = health_runner()
         details["health_exit"] = hcode
+        if hcode != 2 and "probe: token valid" in hout:
+            if "token_expired" in reasons:
+                reasons = [r for r in reasons if r != "token_expired"]
+            details.pop("token_expired_mins", None)
         if hcode == 2:
             if "token_expired" not in reasons:
                 reasons.append("token_expired")

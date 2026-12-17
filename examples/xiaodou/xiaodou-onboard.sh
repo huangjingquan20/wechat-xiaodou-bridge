@@ -49,6 +49,9 @@ cmd_start() {
     python3 "$ILINK_CLIENT" health >/dev/null 2>&1 || hcode=$?
     if [ "$hcode" -ne 2 ]; then
       if [ "$has_owner" = "1" ] && [ "$has_bind_pending" = "0" ]; then
+        if [ "${ILINK_ONBOARD_NO_AUTO_START:-0}" != "1" ]; then
+          "$SCRIPT_DIR/xiaodou-receiver.sh" ensure >/dev/null 2>&1 || true
+        fi
         echo "ONBOARD_STATE=DONE"
         echo "DETAIL=Existing session and owner are already valid; skip QR login and bind."
         python3 "$ONBOARD_PY" status

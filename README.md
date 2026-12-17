@@ -45,11 +45,11 @@
               state/ilink-pending.json                           XIAODOU_RECEIVER_MODE=llm
                          │                                       （3–8 秒即时回复 + 同步写 chatlog.md）
         ┌────────────────┴────────────────┐
-        ▼ 全天 1 小时 Monitor（0 消耗）    ▼ 白天错峰 1 小时接力 Cron 组（最多 12 条）
-  xiaodou-monitor.sh                0/5/10/.../55 0,7-23 * * *（Asia/Shanghai）
+        ▼ 全天 1 小时 Monitor（0 消耗）    ▼ 白天错峰 1 小时接力 Cron（必配 4 条，可扩展至 8/12 条）
+  xiaodou-monitor.sh                0,15,30,45 分各 1 条（0,7-23 * * *，Asia/Shanghai）
    · 严格只读、不留子进程              · 每条间隔均 = 3600s 完全合规
    · 空闲 decision=silent             · 调 xiaodou-check.sh 前台轻守 240s（<300s）
-   · 有未读/掉线/过期立即 wake          · 消息落地 1s 内认领，覆盖 ~80% 白天时段
+   · 有未读/掉线/过期立即 wake          · 4 条保底防休眠，扩展到 12 条可覆盖 ~80% 白天时段
         │                                 │
         └────────────────┬────────────────┘
                          ▼
@@ -95,7 +95,7 @@
 | 任务类型 | 频率 / 参数 | 执行内容 | 作用 |
 | --- | --- | --- | --- |
 | **全天保活 + 唤醒 Monitor（必配）** | `poll_interval_secs=3600`（每 1 小时），`script_timeout_secs=60` | `bash <REPO>/examples/xiaodou/xiaodou-monitor.sh`（严格只读） | 0 消耗巡检；有未读消息、收信掉线或 Token 过期立即唤醒 |
-| **白天错峰接力 Cron（最多 12 条，渐进创建）** | `0/5/10/.../55 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-16,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh` + 分段热态 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，240s 接力守候 + 50 分钟热态连聊 |
+| **白天错峰接力 Cron（默认必配 4 条，可按需扩展至 8/12 条）** | `0/15/30/45 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-16,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh` + 分段热态 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，240s 接力守候 + 50 分钟热态连聊 |
 | **月度运维 Cron（可选）** | `0 4 1 * *`（每月 1 日 04:00） | `rotate-chatlog` + `prune-media` | 归档往月聊天记录并清理过期媒体 |
 
 ---

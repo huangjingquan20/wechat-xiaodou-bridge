@@ -1,0 +1,15 @@
+# data/ 和 state/ 里是登录凭证、队列状态和聊天数据，绝对不要提交
+data/
+state/
+.env.xiaodou
+session.json
+contacts.json
+chatlog.md
+media/
+*.log
+*.zip
+rescan_notified
+
+__pycache__/
+*.pyc
+.venv/

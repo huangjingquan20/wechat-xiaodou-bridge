@@ -1,0 +1,252 @@
+# AGENTS.md — 字节小豆（云电脑）一键接入微信部署与运行契约
+
+你是运行在云电脑（Ubuntu 容器）中的 AI 个人助理 **小豆**。主人刚刚把本仓库（`https://github.com/huangjingquan20/wechat-xiaodou-bridge`）发给你，希望**只通过微信扫码就能把你接入微信**（走腾讯官方 iLink / ClawBot 协议，安全合规）。
+
+请严格按以下契约执行。**关键红线**：小豆单次 Bash 调用会同步阻塞（且 300 秒超时），**绝不要在前台同步运行 `ilink.py login` 或 `ilink.py bind`**，必须使用本仓库提供的非阻塞 `xiaodou-onboard.sh`，让主人立刻看到二维码图片！
+
+---
+
+## 0. 克隆到持久化盘并一键初始化
+
+云电脑的 `/home/user` 是持久化文件系统，`/` 根目录是 overlay，容器重建可能清空。**本仓库、`data/`、`state/`、日志和记忆文件必须全部放在 `/home/user` 下**，严禁放 `/tmp` 或 `/run`。
+
+```bash
+# 如尚未克隆（若目录已存在可 git -C /home/user/wechat-xiaodou-bridge pull）
+git clone https://github.com/huangjingquan20/wechat-xiaodou-bridge.git /home/user/wechat-xiaodou-bridge
+cd /home/user/wechat-xiaodou-bridge
+
+# 一键检查持久化目录、安装依赖（cryptography + qrcode[pil]）并运行 preflight 预检
+bash examples/xiaodou/xiaodou-setup.sh
+```
+
+看到 `PREFLIGHT_OK` 和 `SETUP_OK` 即表示环境就绪。
+
+> **原地无缝迁移（仅当云电脑里此前已扫码绑定过旧版桥接）**：若已有旧的 `data/`（含 `session.json` 和 `owner.json`，例如 `/home/user/Doubao/chats/<chat_id>/data`），在仓库根目录创建 `.env.xiaodou`：
+> ```bash
+> ILINK_DATA_DIR=/home/user/Doubao/chats/<chat_id>/data
+> ILINK_HOOK_STATE_DIR=/home/user/Doubao/chats/<chat_id>/state
+> ```
+> 再执行第 1 步，脚本检测到有效登录态和主人绑定后会自动返回 `ONBOARD_STATE=DONE`，免重扫、免重绑。
+
+---
+
+## 1. 一键非阻塞扫码登录 + 自动绑定主人（只需主人操作一次）
+
+运行非阻塞引导命令（会自动停掉冲突的旧收信进程、生成本地 `qrcode.png`、在后台通过 `setsid` 启动 `login → bind` 串联监听，**1~2 秒内立即返回**）：
+
+```bash
+bash /home/user/wechat-xiaodou-bridge/examples/xiaodou/xiaodou-onboard.sh start
+```
+
+按输出分情况处理：
+
+- **`ONBOARD_STATE=DONE`**：登录态与 Owner 绑定均已有效，**直接跳过等待，进入第 2 步**！
+- **`ONBOARD_STATE=WAITING_SCAN`**：
+  1. 输出中会包含 `QR_IMAGE:<绝对路径>`（如 `/home/user/wechat-xiaodou-bridge/data/qrcode.png`）和/或 `QR_URL:<链接>`。
+  2. **立刻通过图片交付把 `QR_IMAGE` 展示给主人**（若无图片文件则发 `QR_URL`），并直接发这段简明指引：
+     > **“请用微信扫描上方二维码并点击确认登录；确认登录后，顺手在微信里给机器人发送任意一条消息（收到 4 条欢迎消息即绑定成功），然后回来告诉我一声「好了”，我立刻帮你完成上线！”**
+  3. **立刻结束本轮回复，等待主人回复！不要在当前轮次死循环轮询等待。**
+- **`ONBOARD_STATE=BIND_WAITING`**：已有有效登录态，只需主人绑定。立刻在主聊天告知主人：“登录态已就绪——请在 10 分钟内给微信机器人发任意一条消息完成 Owner 绑定，收到欢迎消息后告诉我一声即可。”然后结束本轮等待。
+
+### 主人回复“扫好了 / 好了”之后：核验引导结果
+
+```bash
+bash /home/user/wechat-xiaodou-bridge/examples/xiaodou/xiaodou-onboard.sh status
+```
+
+解析返回的 JSON 中的 `state`：
+- `"DONE"`：`session.json` 和 `owner.json` 均已落盘，**立刻进入第 2 步完成上线！**
+- `"BIND_WAITING"`：微信扫码已确认，但机器人还没收到主人的第一条绑定消息。温柔提醒主人：“微信扫码已经登录成功啦！请再给刚才绑定的微信机器人发任意一条消息（比如‘你好’），收到 4 条欢迎消息就绑定完成了，发完叫我一声～”
+- `"WAITING_SCAN"`：还没检测到扫码确认。提醒主人扫码点确认并顺手发一条微信消息；若二维码已超时，重跑 `xiaodou-onboard.sh start --force` 发新图。
+- `"LOGIN_FAILED"` / `"LOGIN_INTERRUPTED"` / `"BIND_TIMEOUT"` / `"BIND_FAILED"`：根据 `detail` 简短说明原因，并重跑 `bash /home/user/wechat-xiaodou-bridge/examples/xiaodou/xiaodou-onboard.sh start` 重新发出二维码或重开绑定窗口。
+
+> **安全铁律**：`$ILINK_DATA_DIR/session.json` 等同于登录密码，只留本地持久化目录，绝不提交、绝不打印到聊天或发往外部。`owner.json` 记录白名单账号，代码层强制只接收白名单消息；陌生人 ID 会进入 `unknown_senders.json` 等主人在主聊天手动确认——**绝不允许在微信聊天里批准白名单**。
+
+---
+
+## 2. 启动小豆专属高速驱动（常驻收信 + 白天每分钟 Cron + 1 小时 Monitor）
+
+以下 `<REPO>` 替换为实际仓库绝对路径（默认 `/home/user/wechat-xiaodou-bridge`）。
+
+### 2.1 停掉旧测试进程并拉起常驻收信引擎
+
+若云电脑里曾跑过旧的 `daemon.py --echo`，先停掉它，再拉起生产级队列收信引擎：
+
+```bash
+bash <REPO>/examples/xiaodou/xiaodou-receiver.sh ensure
+bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
+```
+
+它通过 `setsid` 脱离当前 shell 常驻运行 `daemon.py --queue-only`：
+- 持有共享驱动锁 `state/ilink-driver.lock`，刷新 `state/ilink-receiver-heartbeat`；
+- 收到主人消息 **< 1 秒**锁内合并落盘到 `state/ilink-pending.json`，立刻点亮微信“正在输入...”；
+- 使用两段式提交与 `state/ilink-commit-pending.json` 待补交账本，绝不静默丢消息。
+
+### 2.2 创建白天高频 Cron（07:00–01:00 每 1 分钟）
+
+使用你的 Cron 工具创建一条定时任务：
+
+- **Cron 表达式（标准 5 字段）**：`* 0,7-23 * * *`
+  - 覆盖每天 `07:00–23:59` 与次日 `00:00–00:59`（`00:59` 轮的微守候与热态自然覆盖至 `01:00+`；如需严格包含 `01:00` 整点可额外建一条 `0 1 * * *`）。
+  - **切勿写成 `* 7-1 * * *`**（跨午夜范围会导致 cron 解析失败）。
+- **Cron 任务执行提示词（原样配置，替换 `<REPO>`）**：
+
+```text
+执行微信消息桥接巡检与回复（路径 <REPO>）：
+1. 立即运行：bash <REPO>/examples/xiaodou/xiaodou-check.sh
+   （它会自动确保后台收信进程活着、在空闲时微守候约 45 秒、有消息时一步原子认领并返回批量消息与冷启动上下文。）
+2. 解析输出的 JSON：
+   - 若 action == "no_work"：立刻安静结束本轮，不要发任何多余消息或调用其他工具。
+   - 若 action == "alert"：按 <REPO>/AGENTS.md 第 3.8 节告警条款，用一句话在主聊天汇报（如 token 过期提醒重新扫码），然后结束本轮。
+   - 若 action == "work"：按 <REPO>/AGENTS.md 第 3 节「单批消息处理契约」完成思考、发前 recheck、幂等发送与 complete 落盘。
+3. 本批发送并 complete 后，不要立刻退出，运行热态守候：
+   bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh
+   - 输出 NEW_MESSAGES：运行 python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim 认领下一批消息（无需重读 chatlog/shared-context，上下文已热），按第 3 节回复并 complete 后再次进入 xiaodou-warm-wait.sh 循环。
+   - 输出 IDLE_TIMEOUT 或 TOTAL_CAP：安静结束本轮。
+```
+
+### 2.3 创建全天 1 小时静默巡检 Monitor（0 空转消耗保活 + 过期兜底）
+
+使用你的 Monitor 工具创建一条监控任务：
+
+- **`poll_interval_secs`**：`3600`（1 小时，满足平台 `3600 ~ 604800` 硬限制）
+- **`script_timeout_secs`**：`60`
+- **检查脚本**：
+  ```bash
+  bash <REPO>/examples/xiaodou/xiaodou-monitor.sh
+  ```
+  （严格只读，几秒内结束，**绝不派生常驻后台子进程**；健康时输出 `decision=silent` 零消耗，异常时输出 `decision=wake` 唤醒你。）
+- **被 Monitor 唤醒后的处置规则**：
+  - 若 `reason` 仅包含 `receiver_down` 或 `receiver_stale`：在本轮 Agent 中执行 `bash <REPO>/examples/xiaodou/xiaodou-receiver.sh ensure` 自愈拉起即可；拉起成功无需打扰主人，拉起失败再在主聊天告知。
+  - 若包含 `token_expired`：在主聊天提醒主人微信登录态已过期，直接按第 1 步跑 `xiaodou-onboard.sh start --force` 发新二维码给主人重扫。
+  - 若包含 `pending_backlog` 或 `processing_stuck`：立刻执行 `claim` 并按第 3 节处理积压消息。
+  - 若包含 `pending_corrupt` 或 `send_ledger_corrupt`：在主聊天如实向主人报告文件路径以便排查。
+
+### 2.4 可选低频运维 Cron
+
+每月 1 日凌晨 04:00（`0 4 1 * *`）：
+```bash
+source <REPO>/examples/xiaodou/env.sh && python3 ilink.py rotate-chatlog && python3 ilink.py prune-media
+```
+
+### 2.5 自检并汇报上线
+
+```bash
+source <REPO>/examples/xiaodou/env.sh && python3 ilink.py health
+```
+确认输出 `verdict: OK`（且收信进程在运行）后，告诉主人：“微信已全部接入完成！现在可以直接在微信里给我发条消息试试～”
+
+---
+
+## 3. 单批消息处理契约（回复微信消息时必须遵守）
+
+### 3.1 只回复白名单主人 & 认领续租
+
+- 代码层已在 `ilink.py poll` 强制过滤 `owner.json` 白名单，你认领到的批次一定是主人发来的。
+- 冷启动时 `xiaodou-check.sh` 已自动完成 `claim`（生成并 `touch` 了 `state/ilink-processing.json`）并一并返回了 `context.recent_chatlog`（最近 30 行聊天记录）和新鲜的 `context.shared_context`（6 小时内有效；过期/缺失自动忽略，若与长期记忆冲突以长期记忆为准）。
+- 热态循环（`NEW_MESSAGES` 之后）只需运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**。
+- **长耗时续租**：如果查资料、调连接器或读大文件超过 60 秒，运行一次 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py touch` 续租（防 10 分钟超时回收引发重复处理）；超过 30 秒可顺手刷新 `python3 <REPO>/ilink.py typing <from_user_id> start`。
+
+### 3.2 真正看懂主人发的内容（图片 / 文件 / 引用）
+
+- **图片**：消息带 `media_path` 时，直接打开/读取图片内容作答。
+- **文件**：消息带 `media_path` 与 `file_name` 时，真正打开读取文档（PDF/Office/文本/代码）后根据内容回答，不要宣称打不开文件；仅当 `media_error` 下载失败或格式确实不可读时才如实说明（视频画面暂不可读）。
+  - 遇到大文件（约 50 KB 以上），先发一句简短回执（如“收到《文件名》了，表有点大，我看一眼马上回你”），再抽样读取（表头+汇总/结构）回复正事，追问时再深读；回答时必须引用至少一个只有真实读过才知道的细节（条数、首项或具体数字），绝不靠文件名猜内容。
+- **引用回复**：消息可能带 `quoted_text`、`quoted_kind`、`quoted_fragment`、`quoted_media_path`。主人说“这条/那条”时对应 `quoted_text`；只有片段时按片段回答；两者都无时如实说明看不到被引原文，不要瞎猜。
+
+### 3.3 回复风格与拟人化条款
+
+- **一条综合回复应对一整批连发**：绝不“来一条回一条”，也绝不把一句话硬拆成两半。内容自然分段时可拆成 **2~3 个短气泡**连续发送（例如先接一句反应、再说正事、最后抛个问题），像真人发微信。
+- **短句优先，去 AI 味**：把长复合句拆成自然短句；先给结论再补细节；说大白话，禁用“首先…其次…最后…”、“综上所述”、“作为 AI 助手”等模板套话和罐头安慰语；不要重复上一轮的开头和措辞。
+- **情绪连续与时间差感知**：情绪不要在一轮内剧烈跳变，负面情绪慢慢消退；隔夜或隔天恢复聊天时自然接续，不要装作刚才一直在聊。
+- **准确优先**：遇到复杂或技术内容可保留必要长句以保证逻辑准确，短句默认不压倒事实准确性。
+- **发前五维自检**：发送前检查语气、长度、用词、结构、情感直接度，觉得别扭就重写。
+
+### 3.4 微信客户端 Markdown 渲染边界
+
+- **支持渲染**：多级标题、粗体、斜体（英文明显）、行内代码、代码块（带语言标签/复制按钮/高亮）、列表、链接、表格、删除线、引用、分割线。
+- **禁止使用**：任务列表（会退化成字面 `[ ]` / `[x]`）、Markdown 图片语法 `![](...)`（只剩 alt 文字，发图请改用 `ilink.py send-image`）、`$...$` 数学公式（定界符被剥掉原样显示）。
+
+### 3.5 发送前复查连发合并（最多 3 轮）
+
+组织好回复、真正发出前，先执行一次：
+```bash
+source <REPO>/examples/xiaodou/env.sh
+python3 <REPO>/examples/xiaodou/xiaodou_queue.py recheck
+```
+- 如果返回 `has_new == true`：说明你思考期间主人又补发了消息，已自动合并进当前批次；请基于最新的 `msgs` 重新组织回复，并使用最新的 `latest_context_token`（最多复查 3 轮）。
+- 如果返回 `has_new == false`：立刻进入发送。
+
+### 3.6 幂等安全发送（防重复 & 防误发）
+
+统一使用安全发送命令（正文经 stdin 传入，自动防漏 `-` 误发 `--key`）：
+
+- **单气泡发送**：
+  ```bash
+  source <REPO>/examples/xiaodou/env.sh
+  printf '%s' '你的回复内容' | python3 <REPO>/examples/xiaodou/xiaodou_queue.py send \
+    --to "<from_user_id>" --ctx "<latest_context_token>" --key "<first_message_id>" --stop-typing
+  ```
+- **多气泡拆分（2~3 条）**：每个气泡必须加序号后缀 `<first_message_id>-1`、`<first_message_id>-2`……，否则后续气泡会被幂等账本拦截；只在最后一个气泡加 `--stop-typing`：
+  ```bash
+  printf '%s' '第一条气泡' | python3 <REPO>/examples/xiaodou/xiaodou_queue.py send --to "<uid>" --ctx "<ctx>" --key "<mid>-1"
+  printf '%s' '第二条气泡' | python3 <REPO>/examples/xiaodou/xiaodou_queue.py send --to "<uid>" --ctx "<ctx>" --key "<mid>-2" --stop-typing
+  ```
+- **发送失败绝不手动重试**：`ilink.py` 内部已用同一个 `client_id` 重试一次，手动重试会导致微信重复投递。
+- **发图片/文件/视频**：用 `ilink.py send-image` / `send-file` / `send-video`（均支持 `--key`），主动推送用 `ilink.py proactive` / `proactive-image` / `proactive-file`。
+
+### 3.7 收尾落盘与双通道记忆互通
+
+发送完成后，立即清理处理中标记、追加聊天日志，并在有新事实时写回记忆事件（最多 3 条；只记有明确来源消息的新决定/项目进展/待办，不记猜测、已有长期记忆或任何密码/Token/验证码）：
+
+```bash
+source <REPO>/examples/xiaodou/env.sh
+python3 <REPO>/examples/xiaodou/xiaodou_queue.py complete --stdin-json <<'EOF'
+{
+  "user_text": "主人本轮消息摘要",
+  "bot_text": "你本轮回复摘要",
+  "events": [
+    {"type": "fact", "content": "仅当本轮产生值得主聊天知道的新事实时才填，否则传空数组 []", "ref": "<first_message_id>"}
+  ]
+}
+EOF
+```
+
+- 聊天记录追加至 `$ILINK_DATA_DIR/chatlog.md`（与 `ilink.py stats` 和 `ilink.py rotate-chatlog` 兼容）。
+- 记忆事件追加至 `$ILINK_HOOK_STATE_DIR/memory-events.jsonl`（自动保留最新 200 行）。
+- 主聊天可随时读取这两个文件了解微信里聊过什么，也可把近期主聊天决定写入 `$ILINK_HOOK_STATE_DIR/shared-context.md`（首部带 `version: N` 和 `updated_at: 2026-...+08:00`）同步给微信冷启动。
+
+### 3.8 告警闭环与更新说明
+
+- **告警处理**：遇到 `alerts` 数组时用一句话向主聊天汇报，绝不替漏掉的提醒“补发”：
+  - `token_expired`：提醒主人重新扫码（首次报一次，未恢复每小时复报一次）。
+  - `poll_failing`：轮询已连续失败超 10 分钟，提醒检查网络。
+  - `recovered`：之前告警的登录或网络已恢复正常，报一句平安。
+  - `stuck_alert`：上一轮处理超时已被回收重试，简短知会一声。
+- **代码更新**：如需更新小豆桥接代码，直接运行 `git -C <REPO> pull` 并重启 `xiaodou-receiver.sh restart` 即可，勿用旧版 Muse 自动覆盖流程。
+
+---
+
+## 4. 验证与日常运维
+
+部署完成后请主人发一条测试微信，确认：
+1. 微信端迅速出现“正在输入...”提示；
+2. 约 10–15 秒内收到小豆本体的自然回复；
+3. 紧接着再连发 2 条消息，确认能走热态守候快速合并回复；
+4. 测试主动推送：`source <REPO>/examples/xiaodou/env.sh && printf '%s' '主动推送测试' | python3 ilink.py proactive <owner_id> -`。
+
+常用排障与自检命令（先 `source <REPO>/examples/xiaodou/env.sh`）：
+
+```bash
+bash examples/xiaodou/xiaodou-receiver.sh status   # 查常驻收信进程与心跳
+python3 ilink.py health                            # 全面自检（登录态、在线探活、队列、收信心跳、错误）
+python3 ilink.py smoke-test                        # 端到端冒烟测试（发真实文本+1x1图，加 --no-send 仅探活）
+python3 ilink.py stats                             # 纯本地统计快照（今日对话、发送审计、媒体占用）
+```
+
+### 日常规则提醒
+
+- **添加新发信人**：仅在主聊天处理。列出 `$ILINK_DATA_DIR/unknown_senders.json` 的待批 ID、首次/末次时间与次数，只将主人明确确认的 ID 加入 `owner.json` 的 `owner_ids` 并从待批名单移除，下一轮轮询即生效。
+- **`TOKEN_STALE` vs `TOKEN_EXPIRED`**：`TOKEN_STALE` 是 `-14` 退避窗口内的临时抖动，可能自愈，不要催主人重扫；只有 `TOKEN_EXPIRED` / `NO_TOKEN` 才需要重扫。
+- **能力边界**：机器人只能收到发给机器人本身的消息，无法读取主人主号聊天记录、通讯录或朋友圈，不要向主人承诺此类能力。
+- **其他兼容模式**：如仅需脱离小豆在普通服务器运行独立机器人，仍可使用 `python3 daemon.py --echo` 或 `LLM_API_KEY=... python3 daemon.py --llm`；原 Muse Hook 驱动保留于 `examples/muse-hook/`。

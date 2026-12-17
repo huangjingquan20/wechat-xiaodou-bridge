@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""Atomic queue, micro-wait, alert, memory, and monitor CLI for Xiaodou.
+
+Designed specifically for ByteDance Xiaodou's cloud-computer runtime:
+  * Standard library only (no jq required, though shell scripts remain compatible).
+  * Shares `state/ilink-queue.lock` with `daemon.py --queue-only` so enqueue,
+    claim, recheck, and stale-processing recovery are strictly race-free.
+  * Supports micro-wait (`check --wait 45 --auto-claim`) inside 1-minute Cron
+    turns so cold-start replies land in ~10-15s without Cron overlap.
+  * Keeps `chatlog.md` and `shared-context.md` / `memory-events.jsonl` compatible
+    with `ilink.py health`, `ilink.py stats`, and `ilink.py rotate-chatlog`.
+"""
+import argparse
+import contextlib
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import subprocess
+import sys
+import time
+
+try:
+    import fcntl
+except ImportError:  # non-Unix fallback for local tests
+    fcntl = None
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
+if REPO_DIR not in sys.path:
+    sys.path.insert(0, REPO_DIR)
+
+DRIVER_LOCK_NAME = "ilink-driver.lock"
+QUEUE_LOCK_NAME = "ilink-queue.lock"
+CRON_WAIT_LOCK_NAME = "ilink-cron-wait.lock"
+PENDING_NAME = "ilink-pending.json"
+PROCESSING_NAME = "ilink-processing.json"
+WARM_NAME = "ilink-warm.json"
+RECEIVER_HB_NAME = "ilink-receiver-heartbeat"
+RECEIVER_PID_NAME = "ilink-receiver.pid"
+ALERT_STATE_NAME = "alert-state.json"
+POLL_LOG_NAME = "poll.log"
+SHARED_CONTEXT_NAME = "shared-context.md"
+MEMORY_EVENTS_NAME = "memory-events.jsonl"
+CHATLOG_NAME = "chatlog.md"
+
+PROCESSING_STALE_SECS = 600
+WARM_HEARTBEAT_FRESH_SECS = 45
+POLL_ERROR_ALERT_SECS = 600
+ALERT_REPEAT_SECS = 3600
+MEMORY_EVENTS_MAX_LINES = 200
+
+
+def get_data_dir():
+    return os.environ.get("ILINK_DATA_DIR") or os.path.join(REPO_DIR, "data")
+
+
+def get_state_dir():
+    return (
+        os.environ.get("ILINK_HOOK_STATE_DIR")
+        or os.environ.get("ILINK_HOOK_STATE")
+        or os.path.join(REPO_DIR, "state")
+    )
+
+
+def get_client_path():
+    return os.environ.get("ILINK_CLIENT") or os.path.join(REPO_DIR, "ilink.py")
+
+
+def _atomic_json_write(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def queue_lock(state_dir):
+    os.makedirs(state_dir, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    lock_path = os.path.join(state_dir, QUEUE_LOCK_NAME)
+    with open(lock_path, "a+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _try_acquire_nb_lock(lock_path):
+    """Non-blocking exclusive flock. Returns open file handle or None."""
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    if fcntl is None:
+        return open(lock_path, "a+", encoding="utf-8")
+    f = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    return f
+
+
+def _is_flock_held_by_other(lock_path):
+    """Return True iff another process currently holds an exclusive flock."""
+    if fcntl is None or not os.path.exists(lock_path):
+        return False
+    try:
+        f = open(lock_path, "a+", encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        f.close()
+
+
+def _append_poll_log(ddir, line):
+    os.makedirs(ddir, exist_ok=True)
+    path = os.path.join(ddir, POLL_LOG_NAME)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"[{stamp}] {line}\n")
+    except OSError:
+        pass
+
+
+def _read_queue_strict(path, ddir=None, label="PENDING_CORRUPT", quarantine=True):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return [], False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("msgs"), list):
+        if quarantine:
+            iso = f"{path}.corrupt-{int(time.time())}-{os.getpid()}"
+            try:
+                os.replace(path, iso)
+                if ddir:
+                    _append_poll_log(
+                        ddir, f"{label}: {path} unparseable, quarantined as {iso}"
+                    )
+            except OSError:
+                pass
+        return [], True
+    return data["msgs"], False
+
+
+def _merge_msgs(existing, incoming):
+    seen = set()
+    out = []
+    for m in list(existing) + list(incoming):
+        mid = m.get("message_id") if isinstance(m, dict) else None
+        if mid is None:
+            out.append(m)
+            continue
+        try:
+            if mid in seen:
+                continue
+            seen.add(mid)
+        except TypeError:
+            pass
+        out.append(m)
+    return out
+
+
+def _load_alert_state(ddir):
+    path = os.path.join(ddir, ALERT_STATE_NAME)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_alert_state(ddir, state):
+    path = os.path.join(ddir, ALERT_STATE_NAME)
+    try:
+        _atomic_json_write(path, state)
+    except OSError:
+        pass
+
+
+def _touch_file(path):
+    """Refresh mtime and (on POSIX) ctime to renew processing lease."""
+    os.utime(path, None)
+
+
+def recover_stale_processing(state_dir, ddir, now=None,
+                             stale_secs=PROCESSING_STALE_SECS):
+    if now is None:
+        now = int(time.time())
+    proc_path = os.path.join(state_dir, PROCESSING_NAME)
+    pending_path = os.path.join(state_dir, PENDING_NAME)
+    recovered = False
+    with queue_lock(state_dir):
+        if not os.path.exists(proc_path):
+            return False
+        try:
+            ctime = int(os.stat(proc_path).st_ctime)
+        except OSError:
+            return False
+        if (now - ctime) <= stale_secs:
+            return False
+        proc_msgs, _ = _read_queue_strict(
+            proc_path, ddir=ddir, label="PROCESSING_CORRUPT"
+        )
+        pending_msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
+        merged = _merge_msgs(proc_msgs, pending_msgs)
+        if merged:
+            _atomic_json_write(pending_path, {"msgs": merged})
+        try:
+            os.remove(proc_path)
+        except FileNotFoundError:
+            pass
+        recovered = bool(proc_msgs)
+    if recovered:
+        st = _load_alert_state(ddir)
+        if not int(st.get("stuck_since") or 0):
+            st["stuck_since"] = max(1, int(now) - int(stale_secs))
+            _save_alert_state(ddir, st)
+        _append_poll_log(
+            ddir,
+            "STALE_PROCESSING_RECOVERED: recycled stale processing batch to pending",
+        )
+    return recovered
+
+
+def warm_alive(state_dir, now=None):
+    if now is None:
+        now = int(time.time())
+    warm_path = os.path.join(state_dir, WARM_NAME)
+    if not os.path.exists(warm_path):
+        return False
+    try:
+        with open(warm_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        hb = int(data.get("heartbeat") or 0)
+        until_n = int(data.get("until") or 0)
+    except Exception:
+        return False
+    return (now - hb) <= WARM_HEARTBEAT_FRESH_SECS and until_n > now
+
+
+def _collect_due_alerts(ddir, has_pending, now=None, consume=False):
+    """Evaluate closed-loop alerts from alert-state.json.
+
+    When consume=True, updates *_last timestamps and clears pending_recovered
+    so the same alert is not emitted twice within its throttle window.
+    """
+    if now is None:
+        now = int(time.time())
+    st = _load_alert_state(ddir)
+    alerts = []
+    changed = False
+
+    exp_since = int(st.get("exp_since") or 0)
+    exp_last = int(st.get("exp_last") or 0)
+    if exp_since > 0:
+        if exp_last == 0:
+            alerts.append({"kind": "token_expired", "repeat": False, "hours": 0})
+            if consume:
+                st["exp_last"] = now
+                changed = True
+        elif (now - exp_last) >= ALERT_REPEAT_SECS:
+            alerts.append({
+                "kind": "token_expired",
+                "repeat": True,
+                "hours": max(1, (now - exp_since) // 3600),
+            })
+            if consume:
+                st["exp_last"] = now
+                changed = True
+
+    err_since = int(st.get("err_since") or 0)
+    err_last = int(st.get("err_last") or 0)
+    if err_since > 0 and (now - err_since) >= POLL_ERROR_ALERT_SECS:
+        if err_last == 0 or (now - err_last) >= ALERT_REPEAT_SECS:
+            alerts.append({
+                "kind": "poll_failing",
+                "minutes": max(1, (now - err_since) // 60),
+            })
+            if consume:
+                st["err_last"] = now
+                changed = True
+
+    rec = st.get("pending_recovered")
+    if isinstance(rec, dict) and rec.get("kind"):
+        alerts.append({
+            "kind": "recovered",
+            "recovered_kind": rec.get("kind"),
+            "minutes": int(rec.get("minutes") or 0),
+        })
+        if consume:
+            st.pop("pending_recovered", None)
+            changed = True
+
+    stuck_since = int(st.get("stuck_since") or 0)
+    stuck_last = int(st.get("stuck_last") or 0)
+    if (has_pending and stuck_since > 0
+            and (now - stuck_since) >= PROCESSING_STALE_SECS
+            and (stuck_last == 0 or (now - stuck_last) >= ALERT_REPEAT_SECS)):
+        alerts.append({
+            "kind": "stuck_alert",
+            "stuck_minutes": max(1, (now - stuck_since) // 60),
+        })
+        if consume:
+            st["stuck_last"] = now
+            changed = True
+
+    if consume and changed:
+        _save_alert_state(ddir, st)
+    return alerts
+
+
+def _summarize_batch(msgs):
+    first_mid = None
+    from_uid = ""
+    latest_ctx = ""
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        if first_mid is None and m.get("message_id") is not None:
+            first_mid = str(m["message_id"])
+        if not from_uid and m.get("from_user_id"):
+            from_uid = str(m["from_user_id"])
+        if m.get("context_token"):
+            latest_ctx = str(m["context_token"])
+    return {
+        "count": len(msgs),
+        "from_user_id": from_uid,
+        "first_message_id": first_mid,
+        "latest_context_token": latest_ctx,
+        "msgs": msgs,
+    }
+
+
+def load_cold_context(state_dir, ddir, chatlog_lines=30,
+                      shared_max_age_hours=6, now=None):
+    """Read recent chatlog tail and fresh shared-context snapshot (cold start)."""
+    if now is None:
+        now = int(time.time())
+    chatlog_path = os.path.join(ddir, CHATLOG_NAME)
+    recent_chatlog = []
+    try:
+        with open(chatlog_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.rstrip("\r\n") for ln in f if ln.strip()]
+        recent_chatlog = lines[-max(1, int(chatlog_lines)):]
+    except OSError:
+        recent_chatlog = []
+
+    shared_path = os.path.join(state_dir, SHARED_CONTEXT_NAME)
+    shared_text = None
+    shared_status = "missing"
+    if os.path.exists(shared_path):
+        try:
+            with open(shared_path, "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+            updated_at = None
+            for ln in raw.splitlines()[:30]:
+                if ln.startswith("updated_at:"):
+                    updated_at = ln.split(":", 1)[1].strip()
+                    break
+            if updated_at:
+                ts = datetime.fromisoformat(
+                    updated_at.replace("Z", "+00:00")
+                ).timestamp()
+                age = max(0, now - int(ts))
+            else:
+                age = max(0, now - int(os.stat(shared_path).st_mtime))
+            if age <= int(shared_max_age_hours * 3600):
+                shared_text = raw
+                shared_status = "fresh"
+            else:
+                shared_status = "stale"
+        except Exception:
+            shared_status = "unreadable"
+
+    return {
+        "chatlog_path": chatlog_path,
+        "recent_chatlog": recent_chatlog,
+        "shared_context_path": shared_path,
+        "shared_context_status": shared_status,
+        "shared_context": shared_text,
+    }
+
+
+def claim_pending(state_dir, ddir, now=None):
+    """Atomically move pending -> processing under queue lock and touch lease."""
+    if now is None:
+        now = int(time.time())
+    recover_stale_processing(state_dir, ddir, now=now)
+    pending_path = os.path.join(state_dir, PENDING_NAME)
+    proc_path = os.path.join(state_dir, PROCESSING_NAME)
+
+    with queue_lock(state_dir):
+        if os.path.exists(proc_path):
+            return {"claimed": False, "reason": "processing_in_flight"}
+        msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
+        if not msgs:
+            return {"claimed": False, "reason": "empty"}
+        _atomic_json_write(proc_path, {"msgs": msgs})
+        _touch_file(proc_path)
+        try:
+            os.remove(pending_path)
+        except FileNotFoundError:
+            pass
+
+    batch = _summarize_batch(msgs)
+    batch["claimed"] = True
+    stuck_alerts = [
+        a for a in _collect_due_alerts(ddir, has_pending=True, now=now, consume=True)
+        if a.get("kind") == "stuck_alert"
+    ]
+    if stuck_alerts:
+        batch["stuck_alert"] = stuck_alerts[0]
+    return batch
+
+
+def recheck_and_merge(state_dir, ddir):
+    """Pre-send recheck: merge any newly arrived pending msgs into processing."""
+    pending_path = os.path.join(state_dir, PENDING_NAME)
+    proc_path = os.path.join(state_dir, PROCESSING_NAME)
+    with queue_lock(state_dir):
+        new_msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
+        if not new_msgs:
+            return {"has_new": False, "new_count": 0}
+        proc_msgs, _ = _read_queue_strict(
+            proc_path, ddir=ddir, label="PROCESSING_CORRUPT"
+        )
+        merged = _merge_msgs(proc_msgs, new_msgs)
+        _atomic_json_write(proc_path, {"msgs": merged})
+        _touch_file(proc_path)
+        try:
+            os.remove(pending_path)
+        except FileNotFoundError:
+            pass
+    summary = _summarize_batch(merged)
+    summary["has_new"] = True
+    summary["new_count"] = len(new_msgs)
+    summary["new_msgs"] = new_msgs
+    return summary
+
+
+def touch_processing(state_dir):
+    proc_path = os.path.join(state_dir, PROCESSING_NAME)
+    with queue_lock(state_dir):
+        if not os.path.exists(proc_path):
+            return {"ok": False, "reason": "no_processing_file"}
+        _touch_file(proc_path)
+        return {"ok": True, "touched": True, "ts": int(time.time())}
+
+
+def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
+                        events=None, write_chatlog=True):
+    """Remove ilink-processing.json, append chatlog.md and memory-events.jsonl."""
+    proc_path = os.path.join(state_dir, PROCESSING_NAME)
+    pending_path = os.path.join(state_dir, PENDING_NAME)
+    removed = False
+    pending_empty = True
+    with queue_lock(state_dir):
+        if os.path.exists(proc_path):
+            try:
+                os.remove(proc_path)
+                removed = True
+            except FileNotFoundError:
+                pass
+        p_msgs, _ = _read_queue_strict(pending_path, ddir=ddir, quarantine=False)
+        pending_empty = len(p_msgs) == 0
+
+    if pending_empty:
+        st = _load_alert_state(ddir)
+        if int(st.get("stuck_since") or 0) > 0:
+            st["stuck_since"] = 0
+            st["stuck_last"] = 0
+            _save_alert_state(ddir, st)
+
+    chatlog_written = 0
+    if write_chatlog and (user_text or bot_text):
+        os.makedirs(ddir, exist_ok=True)
+        chatlog_path = os.path.join(ddir, CHATLOG_NAME)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        lines = []
+        if user_text:
+            clean_u = " ".join(str(user_text).splitlines()).strip()
+            if clean_u:
+                lines.append(f"[{stamp}] 用户：{clean_u}\n")
+        if bot_text:
+            clean_b = " ".join(str(bot_text).splitlines()).strip()
+            if clean_b:
+                lines.append(f"[{stamp}] 我：{clean_b}\n")
+        if lines:
+            with open(chatlog_path, "a", encoding="utf-8") as f:
+                f.writelines(lines)
+            chatlog_written = len(lines)
+
+    events_written = 0
+    if events:
+        os.makedirs(state_dir, exist_ok=True)
+        ev_path = os.path.join(state_dir, MEMORY_EVENTS_NAME)
+        tz8 = timezone(timedelta(hours=8))
+        now_iso = datetime.now(tz8).isoformat(timespec="seconds")
+        valid_rows = []
+        for ev in list(events)[:3]:
+            if not isinstance(ev, dict) or not ev.get("content"):
+                continue
+            row = {
+                "ts": ev.get("ts") or now_iso,
+                "source": ev.get("source") or "wechat",
+                "type": ev.get("type") or "fact",
+                "content": str(ev["content"]).strip(),
+                "ref": str(ev.get("ref") or ""),
+                "status": ev.get("status") or "new",
+            }
+            valid_rows.append(json.dumps(row, ensure_ascii=False) + "\n")
+        if valid_rows:
+            existing_lines = []
+            try:
+                with open(ev_path, "r", encoding="utf-8", errors="replace") as f:
+                    existing_lines = f.readlines()
+            except OSError:
+                existing_lines = []
+            combined = (existing_lines + valid_rows)[-MEMORY_EVENTS_MAX_LINES:]
+            tmp = f"{ev_path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.writelines(combined)
+            os.replace(tmp, ev_path)
+            events_written = len(valid_rows)
+
+    return {
+        "ok": True,
+        "processing_removed": removed,
+        "chatlog_lines_written": chatlog_written,
+        "events_written": events_written,
+        "pending_remaining": not pending_empty,
+    }
+
+
+def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
+                shared_max_age_hours=6, now=None):
+    cur_now = int(time.time()) if now is None else int(now)
+    recover_stale_processing(state_dir, ddir, now=cur_now)
+
+    pending_path = os.path.join(state_dir, PENDING_NAME)
+    proc_path = os.path.join(state_dir, PROCESSING_NAME)
+
+    with queue_lock(state_dir):
+        pending_msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
+        has_pending = len(pending_msgs) > 0
+        has_proc = os.path.exists(proc_path)
+
+    due_alerts = _collect_due_alerts(
+        ddir, has_pending=has_pending, now=cur_now, consume=False
+    )
+    non_stuck_alerts = [a for a in due_alerts if a.get("kind") != "stuck_alert"]
+
+    is_warm = warm_alive(state_dir, now=cur_now)
+    if is_warm and not non_stuck_alerts:
+        return {"action": "no_work", "reason": "warm_worker_active"}
+
+    if has_proc and not non_stuck_alerts:
+        return {"action": "no_work", "reason": "processing_in_flight"}
+
+    if has_pending and not is_warm and not has_proc:
+        if auto_claim:
+            batch = claim_pending(state_dir, ddir, now=cur_now)
+            if not batch.get("claimed"):
+                if non_stuck_alerts:
+                    alerts = _collect_due_alerts(
+                        ddir, has_pending=False, now=cur_now, consume=True
+                    )
+                    return {"action": "alert", "alerts": alerts}
+                return {
+                    "action": "no_work",
+                    "reason": batch.get("reason", "already_claimed"),
+                }
+            alerts = _collect_due_alerts(
+                ddir, has_pending=True, now=cur_now, consume=True
+            )
+            if batch.get("stuck_alert") and not any(
+                a.get("kind") == "stuck_alert" for a in alerts
+            ):
+                alerts.append(batch["stuck_alert"])
+            ctx = load_cold_context(
+                state_dir, ddir,
+                chatlog_lines=chatlog_lines,
+                shared_max_age_hours=shared_max_age_hours,
+                now=cur_now,
+            )
+            return {
+                "action": "work",
+                "claimed": True,
+                "batch": batch,
+                "context": ctx,
+                "alerts": alerts,
+            }
+        alerts = _collect_due_alerts(
+            ddir, has_pending=True, now=cur_now, consume=True
+        )
+        return {
+            "action": "work",
+            "claimed": False,
+            "count": len(pending_msgs),
+            "pending_file": pending_path,
+            "alerts": alerts,
+        }
+
+    if non_stuck_alerts:
+        alerts = _collect_due_alerts(
+            ddir, has_pending=has_pending, now=cur_now, consume=True
+        )
+        return {"action": "alert", "alerts": alerts}
+
+    return {"action": "no_work", "reason": "idle"}
+
+
+def cmd_check(args):
+    state_dir = get_state_dir()
+    ddir = get_data_dir()
+    wait_secs = max(0, int(args.wait))
+
+    res = _check_once(
+        state_dir, ddir,
+        auto_claim=args.auto_claim,
+        chatlog_lines=args.chatlog_lines,
+        shared_max_age_hours=args.shared_max_age_hours,
+    )
+    if res["action"] != "no_work" or res.get("reason") != "idle" or wait_secs <= 0:
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    # Micro-wait inside a 1-minute Cron turn: acquire non-blocking lock so
+    # overlapping Cron turns never pile up.
+    wait_lock_path = os.path.join(state_dir, CRON_WAIT_LOCK_NAME)
+    lock_f = _try_acquire_nb_lock(wait_lock_path)
+    if lock_f is None:
+        print(json.dumps(
+            {"action": "no_work", "reason": "cron_waiter_active"},
+            ensure_ascii=False,
+        ))
+        return 0
+
+    start = time.monotonic()
+    deadline = start + wait_secs
+    try:
+        while True:
+            res = _check_once(
+                state_dir, ddir,
+                auto_claim=args.auto_claim,
+                chatlog_lines=args.chatlog_lines,
+                shared_max_age_hours=args.shared_max_age_hours,
+            )
+            if res["action"] != "no_work" or res.get("reason") != "idle":
+                res["waited_secs"] = round(time.monotonic() - start, 2)
+                print(json.dumps(res, ensure_ascii=False))
+                return 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                res["waited_secs"] = round(time.monotonic() - start, 2)
+                print(json.dumps(res, ensure_ascii=False))
+                return 0
+            time.sleep(min(1.0, remaining))
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_f.close()
+
+
+def get_receiver_status(state_dir, stale_secs=None, now=None):
+    if now is None:
+        now = int(time.time())
+    if stale_secs is None:
+        stale_secs = int(os.environ.get("ILINK_RECEIVER_STALE_SECS", "300"))
+    lock_path = os.path.join(state_dir, DRIVER_LOCK_NAME)
+    pid_path = os.path.join(state_dir, RECEIVER_PID_NAME)
+    hb_path = os.path.join(state_dir, RECEIVER_HB_NAME)
+
+    lock_held = _is_flock_held_by_other(lock_path)
+    pid = None
+    pid_alive = False
+    if os.path.exists(pid_path):
+        try:
+            with open(pid_path, "r", encoding="utf-8") as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+            pid_alive = True
+        except Exception:
+            pid_alive = False
+
+    hb_age = None
+    if os.path.exists(hb_path):
+        try:
+            hb_age = max(0, now - int(os.stat(hb_path).st_mtime))
+        except OSError:
+            hb_age = None
+
+    running = lock_held or (fcntl is None and pid_alive)
+    stale = running and hb_age is not None and hb_age > stale_secs
+    return {
+        "running": running,
+        "lock_held": lock_held,
+        "pid": pid,
+        "pid_alive": pid_alive,
+        "heartbeat_age_secs": hb_age,
+        "stale": stale,
+        "stale_threshold_secs": stale_secs,
+    }
+
+
+def evaluate_monitor_check(state_dir, ddir, offline=False, now=None,
+                           health_runner=None):
+    """Strictly read-only health check for Xiaodou's 1-hour Monitor.
+
+    Never spawns resident background processes (required by Xiaodou Monitor
+    contract). Returns (decision, reasons, details).
+    """
+    if now is None:
+        now = int(time.time())
+    reasons = []
+    details = {}
+
+    recv = get_receiver_status(state_dir, now=now)
+    details["receiver"] = recv
+    if not recv["running"]:
+        reasons.append("receiver_down")
+    elif recv["stale"]:
+        reasons.append("receiver_stale")
+
+    # Queue inspection (read-only: quarantine=False)
+    pending_path = os.path.join(state_dir, PENDING_NAME)
+    proc_path = os.path.join(state_dir, PROCESSING_NAME)
+    pending_msgs, pending_corrupt = _read_queue_strict(
+        pending_path, quarantine=False
+    )
+    pending_stale_secs = int(
+        os.environ.get("ILINK_MONITOR_PENDING_STALE_SECS", "900")
+    )
+    details["pending_count"] = len(pending_msgs)
+    details["pending_corrupt"] = pending_corrupt
+    if pending_corrupt:
+        reasons.append("pending_corrupt")
+    elif pending_msgs:
+        try:
+            p_age = max(0, now - int(os.stat(pending_path).st_mtime))
+        except OSError:
+            p_age = 0
+        details["pending_age_secs"] = p_age
+        if p_age >= pending_stale_secs:
+            reasons.append("pending_backlog")
+
+    if os.path.exists(proc_path):
+        try:
+            proc_age = max(0, now - int(os.stat(proc_path).st_ctime))
+        except OSError:
+            proc_age = 0
+        details["processing_age_secs"] = proc_age
+        if proc_age > PROCESSING_STALE_SECS:
+            reasons.append("processing_stuck")
+
+    # Alert state inspection
+    st = _load_alert_state(ddir)
+    exp_since = int(st.get("exp_since") or 0)
+    err_since = int(st.get("err_since") or 0)
+    if exp_since > 0:
+        reasons.append("token_expired")
+        details["token_expired_mins"] = max(0, (now - exp_since) // 60)
+    if err_since > 0 and (now - err_since) >= POLL_ERROR_ALERT_SECS:
+        reasons.append("poll_failing")
+        details["poll_failing_mins"] = max(0, (now - err_since) // 60)
+
+    # Run ilink.py health (bounded short timeout, no background children)
+    if health_runner is None:
+        def health_runner():
+            cmd = [sys.executable, get_client_path(), "health"]
+            if offline:
+                cmd.append("--offline")
+            env = dict(os.environ)
+            env["ILINK_DATA_DIR"] = ddir
+            env["ILINK_HOOK_STATE_DIR"] = state_dir
+            r = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=20, env=env
+            )
+            return r.returncode, (r.stdout or "").strip()
+
+    try:
+        hcode, hout = health_runner()
+        details["health_exit"] = hcode
+        if hcode == 2:
+            if "token_expired" not in reasons:
+                reasons.append("token_expired")
+            details["health_summary"] = hout[-300:]
+        elif hcode == 1 and "send ledger is corrupt" in hout:
+            reasons.append("send_ledger_corrupt")
+            details["health_summary"] = hout[-300:]
+    except Exception as e:
+        reasons.append("health_probe_error")
+        details["health_error"] = f"{type(e).__name__}: {e}"
+
+    # Deduplicate reasons while preserving order
+    dedup_reasons = list(dict.fromkeys(reasons))
+    decision = "wake" if dedup_reasons else "silent"
+    return decision, dedup_reasons, details
+
+
+def cmd_send(args):
+    text = args.text if args.text is not None else sys.stdin.read()
+    stripped = text.strip()
+    if not stripped or stripped.startswith("--"):
+        print(
+            "SEND_REJECTED: empty text or text starts with '--'",
+            file=sys.stderr,
+        )
+        return 2
+    env = dict(os.environ)
+    env["ILINK_DATA_DIR"] = get_data_dir()
+    env["ILINK_HOOK_STATE_DIR"] = get_state_dir()
+    cmd = [
+        sys.executable, get_client_path(), "send",
+        args.to, args.ctx, "-", "--key", args.key,
+    ]
+    r = subprocess.run(cmd, input=text, text=True, capture_output=True,
+                       timeout=120, env=env)
+    if r.stdout:
+        sys.stdout.write(r.stdout)
+    if r.stderr:
+        sys.stderr.write(r.stderr)
+    if args.stop_typing:
+        try:
+            subprocess.run(
+                [sys.executable, get_client_path(), "typing", args.to, "stop"],
+                capture_output=True, timeout=15, env=env,
+            )
+        except Exception:
+            pass
+    return r.returncode
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="xiaodou_queue.py",
+        description="Atomic queue & memory helper for the Xiaodou WeChat bridge.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_check = sub.add_parser("check", help="Check queue/alerts (with optional micro-wait)")
+    p_check.add_argument("--wait", type=int, default=0,
+                         help="Micro-wait seconds when idle (0 disables)")
+    p_check.add_argument("--auto-claim", action="store_true",
+                         help="Atomically claim pending batch + load cold context")
+    p_check.add_argument("--chatlog-lines", type=int, default=30)
+    p_check.add_argument("--shared-max-age-hours", type=float, default=6.0)
+
+    sub.add_parser("claim", help="Atomically claim pending -> processing")
+    sub.add_parser("touch", help="Refresh processing lease timestamp")
+    sub.add_parser("recheck", help="Merge newly arrived pending msgs into processing")
+
+    p_ctx = sub.add_parser("context", help="Read cold-start chatlog & shared-context")
+    p_ctx.add_argument("--chatlog-lines", type=int, default=30)
+    p_ctx.add_argument("--shared-max-age-hours", type=float, default=6.0)
+
+    p_send = sub.add_parser("send", help="Safe keyed send wrapper (body via stdin)")
+    p_send.add_argument("--to", required=True)
+    p_send.add_argument("--ctx", required=True)
+    p_send.add_argument("--key", required=True)
+    p_send.add_argument("--text", default=None, help="Optional inline text (default stdin)")
+    p_send.add_argument("--stop-typing", action="store_true")
+
+    p_comp = sub.add_parser("complete", help="Clear processing & append chatlog/events")
+    p_comp.add_argument("--user-text", default="")
+    p_comp.add_argument("--bot-text", default="")
+    p_comp.add_argument("--event-json", action="append", default=[])
+    p_comp.add_argument("--stdin-json", action="store_true",
+                        help="Read {user_text, bot_text, events} JSON from stdin")
+    p_comp.add_argument("--no-chatlog", action="store_true")
+
+    sub.add_parser("receiver-status", help="Inspect daemon.py --queue-only liveness")
+
+    p_mon = sub.add_parser("monitor-check", help="Read-only check for 1h Xiaodou Monitor")
+    p_mon.add_argument("--offline", action="store_true")
+
+    args = parser.parse_args(argv)
+    state_dir = get_state_dir()
+    ddir = get_data_dir()
+
+    if args.cmd == "check":
+        return cmd_check(args)
+    if args.cmd == "claim":
+        print(json.dumps(claim_pending(state_dir, ddir), ensure_ascii=False))
+        return 0
+    if args.cmd == "touch":
+        res = touch_processing(state_dir)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "recheck":
+        print(json.dumps(recheck_and_merge(state_dir, ddir), ensure_ascii=False))
+        return 0
+    if args.cmd == "context":
+        print(json.dumps(
+            load_cold_context(
+                state_dir, ddir,
+                chatlog_lines=args.chatlog_lines,
+                shared_max_age_hours=args.shared_max_age_hours,
+            ),
+            ensure_ascii=False,
+        ))
+        return 0
+    if args.cmd == "send":
+        return cmd_send(args)
+    if args.cmd == "complete":
+        user_text = args.user_text
+        bot_text = args.bot_text
+        events = []
+        if args.stdin_json:
+            payload = json.loads(sys.stdin.read() or "{}")
+            user_text = payload.get("user_text", user_text)
+            bot_text = payload.get("bot_text", bot_text)
+            events.extend(payload.get("events") or [])
+        for raw in args.event_json:
+            try:
+                events.append(json.loads(raw))
+            except ValueError:
+                pass
+        res = complete_processing(
+            state_dir, ddir,
+            user_text=user_text,
+            bot_text=bot_text,
+            events=events,
+            write_chatlog=not args.no_chatlog,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.cmd == "receiver-status":
+        res = get_receiver_status(state_dir)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if (res["running"] and not res["stale"]) else 1
+    if args.cmd == "monitor-check":
+        decision, reasons, details = evaluate_monitor_check(
+            state_dir, ddir, offline=args.offline
+        )
+        print(f"decision={decision}")
+        print(f"reason={','.join(reasons) if reasons else 'ok'}")
+        print(f"details={json.dumps(details, ensure_ascii=False)}")
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

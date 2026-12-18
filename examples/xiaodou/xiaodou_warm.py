@@ -8,9 +8,9 @@ import time
 import xiaodou_queue as q
 
 
-def seconds(name, default):
+def seconds(name, default, minimum=1):
     try:
-        return max(1, int(os.environ.get("ILINK_WARM_" + name, default)))
+        return max(minimum, int(os.environ.get("ILINK_WARM_" + name, default)))
     except ValueError:
         return default
 
@@ -49,7 +49,10 @@ def renew(state, sender="", relay=False, now=None):
     idle = seconds("IDLE", 3000)
     if os.getenv("ILINK_WARM_ADAPTIVE") == "1" and not old:
         idle = min(idle, seconds("FIRST_IDLE", 900))
-    until = min(since + seconds("TOTAL", 6000), activity + idle)
+    total = seconds("TOTAL", 0, minimum=0)
+    until = activity + idle
+    if total > 0:
+        until = min(since + total, until)
     if until <= now:
         return None
     marker = dict(since=since, activity=activity, until=until, heartbeat=now, idle=idle)
@@ -72,7 +75,8 @@ def wait(state, continuing=False, session=None):
             marker = read(path)
         if not marker:
             return "TOTAL_CAP"
-        end = marker["since"] + seconds("TOTAL", 6000)
+        total = seconds("TOTAL", 0, minimum=0)
+        end = (marker["since"] + total) if total > 0 else None
         idle = marker["activity"] + marker.get("idle", seconds("IDLE", 3000))
     with q.queue_wakeup(state) as wait_for_queue:
         return _watch(state, path, pending, start, call, poll, end, idle, wait_for_queue)
@@ -86,10 +90,11 @@ def _watch(state, path, pending, start, call, poll, end, idle, wait_for_queue):
                 return "TOTAL_CAP"
             now = int(time.time())
             left = call - (time.monotonic() - start)
-            if now >= min(end, idle):
+            limit = idle if end is None else min(end, idle)
+            if now >= limit:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(path)
-                return "TOTAL_CAP" if now >= end else "IDLE_TIMEOUT"
+                return "TOTAL_CAP" if (end is not None and now >= end) else "IDLE_TIMEOUT"
             msgs, _ = q._read_queue_strict(pending, quarantine=False)
             if msgs or left <= 0 or now - current["heartbeat"] >= 10:
                 current["heartbeat"] = now
@@ -98,7 +103,7 @@ def _watch(state, path, pending, start, call, poll, end, idle, wait_for_queue):
                 return "NEW_MESSAGES"
             if left <= 0:
                 return "CONTINUE_WAIT"
-        wait_for_queue(max(0.05, min(poll, left, max(0.05, min(end, idle) - now))))
+        wait_for_queue(max(0.05, min(poll, left, max(0.05, limit - now))))
 
 
 if __name__ == "__main__":

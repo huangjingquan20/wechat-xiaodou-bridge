@@ -44,11 +44,11 @@ export ILINK_CRON_RELAY_TOTAL="${ILINK_CRON_RELAY_TOTAL:-1500}"
 #   ILINK_WARM_IDLE=3000     -> 50-minute idle follow-up window per reply
 #   ILINK_WARM_CALL_CAP=200  -> each Bash call caps at 200s (< 300s) and prints
 #                               CONTINUE_WAIT so `--continue` chains smoothly
-#   ILINK_WARM_TOTAL=6000    -> worker ceiling, separate from idle timeout
-#                               (15 x 200s segments verified safe in live probe)
+#   ILINK_WARM_TOTAL=0       -> 0 disables total-duration cap (only idle timeout
+#                               and 30000-char warm_handoff end a warm session)
 export ILINK_WARM_IDLE="${ILINK_WARM_IDLE:-3000}"
 export ILINK_WARM_CALL_CAP="${ILINK_WARM_CALL_CAP:-200}"
-export ILINK_WARM_TOTAL="${ILINK_WARM_TOTAL:-6000}"
+export ILINK_WARM_TOTAL="${ILINK_WARM_TOTAL:-0}"
 export ILINK_WARM_RELAY_AFTER="${ILINK_WARM_RELAY_AFTER:-1800}"
 export ILINK_WARM_ADAPTIVE="${ILINK_WARM_ADAPTIVE:-0}"
 export ILINK_WARM_FIRST_IDLE="${ILINK_WARM_FIRST_IDLE:-900}"

@@ -10,6 +10,12 @@
 
 基于腾讯官方 **iLink / ClawBot 协议**（`ilinkai.weixin.qq.com`），扫码授权后，你可以直接在微信里和 **小豆本体** 实时聊天（保留小豆自己的记忆、联网与工具能力），小豆也能主动给你发微信提醒，实现小豆 App + 微信双通道。
 
+<p align="center">
+  <img src="docs/demo-chat-1.jpg" width="320" alt="微信消息列表中的小豆 AI 联系人" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/demo-chat-2.jpg" width="320" alt="微信内多图识别与小豆自然回复实拍" />
+</p>
+
 ---
 
 ## 一句话快速接入（用户只需扫码）
@@ -150,7 +156,7 @@ python3 -m unittest discover -s tests -v
 
 - **多媒体发送实测边界**：
   - **图片**：支持正常发送与接收（`send-image` / `proactive-image`）。
-  - **音频 / 语音**：腾讯 iLink 通道侧目前不支持出站语音条（`send-voice` 会被服务端静默丢弃），但**直接发送 `.mp3` 等音频文件**（`send-file` / `proactive-file`）在微信客户端内可直接点开收听。
+  - **音频 / 语音**：腾讯 iLink 通道侧目前不支持出站原生语音条（SILK，`send-voice` / `proactive-voice` 会被静默丢弃、客户端不显示），但**直接发送 `.mp3` 音频文件**（`send-file` / `proactive-file` / `xiaodou-push.sh --file`）可在微信客户端内以音频文件形式直接点开收听（文件名应使用概括语音内容的中文名，并避免开头带“内容由豆包AI生成”类播报）。
   - **视频**：支持发送**不大于 256 KB** 的视频文件（`send-video` / `proactive-video`）。
 - **工具进度条与出站引用**：均为腾讯 iLink 通道侧当前限制（进度以“正在输入...”表示）。
 - **隐私与能力边界**：机器人仅接收发给机器人自身的消息，无法读取主号聊天记录、通讯录或朋友圈。

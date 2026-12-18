@@ -10,6 +10,12 @@
 
 Built on Tencent's official **iLink / ClawBot** protocol (`ilinkai.weixin.qq.com`) and adapted from [gfydfhcf/wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge) specifically for Xiaodou's Ubuntu cloud-computer runtime.
 
+<p align="center">
+  <img src="docs/demo-chat-1.jpg" width="320" alt="Xiaodou AI bot in WeChat chat list" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/demo-chat-2.jpg" width="320" alt="Multi-image understanding and natural reply in WeChat" />
+</p>
+
 ## Quick Start (One Sentence to Xiaodou)
 
 Send this message to your Xiaodou assistant:
@@ -27,7 +33,7 @@ Xiaodou follows [`AGENTS.md`](AGENTS.md) end-to-end:
 
 - **Platform-verified scheduling & timezone awareness**: Both Cron and Monitor on Xiaodou enforce a hard `minExecInterval=3600s` (1 hour); Cron receipts inject `Asia/Shanghai` (use `0,7-23` for 07:00–01:00 Beijing time, or `0-16,23` if `UTC`).
 - **Resident queue-only receiver (`daemon.py --queue-only`)**: persists inbound owner messages in `< 1s` under `state/ilink-queue.lock`, lights WeChat's "typing..." indicator immediately, and uses two-phase commit (`ilink-commit-pending.json`) so no message is silently lost.
-- **Event-driven baton-relay wake + 50-minute segmented warm replies**: `examples/xiaodou/xiaodou-check.sh` runs segmented `240s` (`< 300s` Bash cap) loops via `continue_check` + `--continue` (`ILINK_CRON_RELAY_TOTAL=1500`, absorbing up to ~10 minutes of platform jitter) and yields gracefully in `< 1s` (`handed_off`) when the next 15-min Cron arrives, with Linux inotify enabled by default (`ILINK_QUEUE_NOTIFY=0` restores polling). Platform scheduling can still leave gaps between calls. After each reply, `examples/xiaodou/xiaodou-warm-wait.sh` keeps the turn hot for **50 minutes** (`ILINK_WARM_IDLE=3000`, `ILINK_WARM_TOTAL=6000`, segmented into `200s` calls via `CONTINUE_WAIT` + `--continue`) for ~5–15s follow-up replies.
+- **Event-driven baton-relay wake + 50-minute segmented warm replies**: `examples/xiaodou/xiaodou-check.sh` runs segmented `240s` (`< 300s` Bash cap) loops via `continue_check` + `--continue` (`ILINK_CRON_RELAY_TOTAL=1500`, absorbing up to ~10 minutes of platform jitter) and yields gracefully in `< 1s` (`handed_off`) when the next 15-min Cron arrives, with Linux inotify enabled by default (`ILINK_QUEUE_NOTIFY=0` restores polling). Platform scheduling can still leave gaps between calls. After each reply, `examples/xiaodou/xiaodou-warm-wait.sh` keeps the turn hot for **50 minutes** (`ILINK_WARM_IDLE=3000`, `ILINK_WARM_TOTAL=0` so only the 50-min idle timeout or 30,000-char `warm_handoff` ends a warm session, segmented into `200s` calls via `CONTINUE_WAIT` + `--continue`) for ~5–15s follow-up replies.
 - **Zero-cost hourly watchdog (`examples/xiaodou/xiaodou-monitor.sh`)**: strictly read-only, wakes immediately on unread messages (`ILINK_MONITOR_PENDING_STALE_SECS=0`) and stays `decision=silent` (0 token cost) when idle.
 - **Optional 24/7 3–8s LLM mode (`XIAODOU_RECEIVER_MODE=llm`)**: set `XIAODOU_RECEIVER_MODE=llm` + `LLM_API_KEY` in `.env.xiaodou` to reply immediately via any OpenAI-compatible API while still syncing exchanges to `chatlog.md` and staying monitored by the 1h watchdog.
 - **Scheduled & proactive WeChat delivery**: `examples/xiaodou/xiaodou-push.sh` pushes dynamic Cron summaries (daily news, briefings) directly to the bound Owner and appends to `chatlog.md`, while `xiaodou_queue.py schedule` (`--in` / `--at` / `--daily`) stores fixed reminders in `state/ilink-scheduled.json` dispatched every ~5s by resident `daemon.py` (bypassing the 1-hour platform Cron floor for minute-level reminders).
@@ -63,7 +69,7 @@ python3 examples/xiaodou/xiaodou_queue.py latency --mode cold --limit 100
 ## Verified Media & Protocol Notes
 
 - **Images**: supported (`send-image` / `proactive-image`).
-- **Audio / Voice**: Tencent's iLink channel silently drops outbound voice messages (`send-voice`), but sending `.mp3` audio files via `send-file` / `proactive-file` plays normally in WeChat.
+- **Audio / Voice**: Tencent's iLink channel silently drops outbound native SILK voice bubbles (`send-voice` / `proactive-voice` — never shown on the client), but sending `.mp3` audio files via `send-file` / `proactive-file` / `xiaodou-push.sh --file` plays normally in WeChat (as an audio file card). Name the `.mp3` concisely in Chinese summarizing its content and omit AI-generated intro disclaimers at the start.
 - **Video**: supports sending video files up to **256 KB** (`send-video` / `proactive-video`).
 
 ## Tests

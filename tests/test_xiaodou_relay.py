@@ -268,5 +268,5 @@ class RelayTests(unittest.TestCase):
             subprocess.run(["bash", str(install / upgrade.relative_to(origin)), "--migrate-warm"],
                            check=True, capture_output=True, timeout=15)
         self.assertEqual((install / "revision").read_text(), "updated")
-        self.assertEqual(config.read_text(), "ILINK_WARM_TOTAL=6000 # old\nILINK_WARM_IDLE=1234\nCUSTOM=value\n")
+        self.assertEqual(config.read_text(), "ILINK_WARM_TOTAL=0 # old\nILINK_WARM_IDLE=1234\nCUSTOM=value\n")
         self.assertEqual(session.read_text(), "dummy")

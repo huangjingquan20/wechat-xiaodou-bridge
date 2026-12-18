@@ -43,7 +43,7 @@
 
 1. **收信零阻塞**：`daemon.py --queue-only` 收到消息 **< 1 秒**即写入 `state/ilink-pending.json` 并立刻点亮微信“正在输入...”，不做 25 秒阻塞合并（连发合并由小豆发前 `recheck` 完成）。
 2. **接力棒无缝守候（`ILINK_CRON_WAIT_SECS=240` / `ILINK_CRON_RELAY_TOTAL=1500`）**：只需 `0/15/30/45` 共 **4 条** 1 小时 Cron（每条间隔严格 `3600s` 合规）；每班通过 `xiaodou-check.sh` 持 `ilink-cron-wait.lock` 以 `240s` 分段循环守候（返回 `continue_check` 后传 `--continue` 续接，单班最长 25 分钟以吸收高达 ~10 分钟的平台 jitter）；下一班 Cron 到点写交棒信号后，上一班在 0.5 秒内返回 `handed_off` 和平交棒退出，下一班立刻接管，守候期间优先使用 Linux inotify 监听队列的原子替换，默认每 0.5 秒兜底检查。平台挂起或分段续接期间可能有空档。
-3. **50 分钟分段热态守候（`ILINK_WARM_IDLE=3000` / `ILINK_WARM_CALL_CAP=200` / `ILINK_WARM_TOTAL=6000`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **50 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，目标空闲窗口 50 分钟。云电脑实测的是 15 轮 × 180 秒，未验证 50 分钟。
+3. **50 分钟分段热态守候（`ILINK_WARM_IDLE=3000` / `ILINK_WARM_CALL_CAP=200` / `ILINK_WARM_TOTAL=0`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **50 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，目标空闲窗口 50 分钟，默认不设总时长上限（仅由 50 分钟空闲或单局 30,000 字 `warm_handoff` 结束）。云电脑实测的是 15 轮 × 180 秒，未验证 50 分钟。
 4. **Monitor 有未读消息立刻唤醒（`ILINK_MONITOR_PENDING_STALE_SECS=0`）**：`xiaodou-monitor.sh` 严格按小豆 Monitor 协议输出单行 UTF-8 JSON（`{"decision":"silent"|"wake","reason":"...","payload":{...}}`，`<= 16 KiB`）；每当巡检发现 `ilink-pending.json` 非空（且当前没有活跃热态 Worker 或正在处理的批次），立刻返回 `decision="wake"` + `reason="pending_messages"`，夜间与保底时段不再等 15 分钟积压阈值。
 5. **可选 3–8 秒全天候模式（`XIAODOU_RECEIVER_MODE=llm`）**：在 `.env.xiaodou` 设置 `XIAODOU_RECEIVER_MODE=llm` 与 `LLM_API_KEY` 并执行 `xiaodou-receiver.sh restart`，即可全天秒回并自动把对话写进 `chatlog.md`，同时继续由 `xiaodou-monitor.sh` 每小时保活巡检。
 
@@ -144,8 +144,8 @@ python3 examples/xiaodou/xiaodou_queue.py latency --mode llm
 
 ```bash
 # 例：无缝复用云电脑里之前已经扫码绑定的 data/ 目录（无需重新扫码）
-ILINK_DATA_DIR=/home/user/Doubao/chats/38457887896921346/data
-ILINK_HOOK_STATE_DIR=/home/user/Doubao/chats/38457887896921346/state
+ILINK_DATA_DIR=/home/user/Doubao/chats/<chat_id>/data
+ILINK_HOOK_STATE_DIR=/home/user/Doubao/chats/<chat_id>/state
 
 # Monitor 发现未读消息立即唤醒阈值（0 = 只要队列非空且无活跃 Worker 即唤醒）
 ILINK_MONITOR_PENDING_STALE_SECS=0
@@ -164,7 +164,7 @@ ILINK_CRON_RELAY_TOTAL=1500
 # 热态守候参数（50 分钟待机，每段 200s 安全低于 300s Bash 上限）
 ILINK_WARM_IDLE=3000
 ILINK_WARM_CALL_CAP=200
-ILINK_WARM_TOTAL=6000
+ILINK_WARM_TOTAL=0
 ILINK_WARM_RELAY_AFTER=1800
 ILINK_WARM_ADAPTIVE=0  # 1 表示首次短等，收到追问后恢复完整空闲窗口
 ILINK_WARM_FIRST_IDLE=900

@@ -18,6 +18,7 @@ if XIAODOU_DIR not in sys.path:
     sys.path.insert(0, XIAODOU_DIR)
 
 import daemon  # noqa: E402
+import ilink  # noqa: E402
 import xiaodou_queue as xq  # noqa: E402
 
 
@@ -46,9 +47,10 @@ class XiaodouScheduleUnitTests(unittest.TestCase):
                 "import json, os, sys\n"
                 f"CAP = {cap!r}\n"
                 "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-                "if cmd == 'proactive':\n"
+                "if cmd in ('proactive', 'proactive-file'):\n"
                 "    to = sys.argv[2]\n"
-                "    text = sys.stdin.read() if sys.argv[3] == '-' else sys.argv[3]\n"
+                "    arg3 = sys.argv[3]\n"
+                "    text = sys.stdin.read() if (cmd == 'proactive' and arg3 == '-') else arg3\n"
                 "    key = sys.argv[sys.argv.index('--key') + 1] if '--key' in sys.argv else ''\n"
                 "    seen_path = CAP + '.keys'\n"
                 "    keys = set(open(seen_path).read().splitlines()) if os.path.exists(seen_path) else set()\n"
@@ -59,7 +61,7 @@ class XiaodouScheduleUnitTests(unittest.TestCase):
                 "        with open(seen_path, 'a', encoding='utf-8') as kf:\n"
                 "            kf.write(key + '\\n')\n"
                 "    with open(CAP, 'a', encoding='utf-8') as out:\n"
-                "        out.write(json.dumps({'to': to, 'text': text, 'key': key}, ensure_ascii=False) + '\\n')\n"
+                "        out.write(json.dumps({'cmd': cmd, 'to': to, 'text': text, 'key': key}, ensure_ascii=False) + '\\n')\n"
                 "    print('PROACTIVE_OK')\n"
                 "    sys.exit(0)\n"
                 "sys.exit(2)\n"
@@ -265,6 +267,34 @@ class XiaodouScheduleUnitTests(unittest.TestCase):
         self.assertEqual(json.loads(r_list.stdout)["count"], 1)
         r_cancel = self._run_q("schedule", "cancel", jid)
         self.assertTrue(json.loads(r_cancel.stdout)["removed"])
+
+    def test_chinese_mp3_file_push_and_media_item(self):
+        # 1. Verify ilink._media_item preserves descriptive Chinese .mp3 filename verbatim.
+        up = {"media": {"aes_key": "k"}, "md5": "abc", "rawsize": 1234, "cipher_size": 1248}
+        mp3_path = os.path.join(self.tmp, "晚安问候.mp3")
+        item = ilink._media_item(mp3_path, up, 4)
+        self.assertEqual(item["type"], 4)
+        self.assertEqual(item["file_item"]["file_name"], "晚安问候.mp3")
+
+        # 2. Verify xiaodou_queue push --file dispatches Chinese .mp3 via proactive-file & logs basename.
+        script, cap = self._make_fake_ilink()
+        news_mp3 = os.path.join(self.tmp, "今日新闻播报.mp3")
+        with open(news_mp3, "wb") as f:
+            f.write(b"ID3fake-mp3-bytes")
+        r = self._run_q(
+            "push", "--file", news_mp3, "--key", "mp3-1",
+            extra_env={"ILINK_CLIENT": script},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        out = json.loads(r.stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["chatlog_written"], 1)
+        with open(cap, encoding="utf-8") as f:
+            row = json.loads(f.readline())
+        self.assertEqual(row["cmd"], "proactive-file")
+        self.assertTrue(row["text"].endswith("今日新闻播报.mp3"))
+        with open(os.path.join(self.data, "chatlog.md"), encoding="utf-8") as f:
+            self.assertIn("[proactive-file: 今日新闻播报.mp3]", f.read())
 
 
 if __name__ == "__main__":

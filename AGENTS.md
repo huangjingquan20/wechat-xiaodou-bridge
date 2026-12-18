@@ -268,7 +268,12 @@ python3 <REPO>/examples/xiaodou/xiaodou_queue.py recheck
   printf '%s' '第二条气泡' | python3 <REPO>/examples/xiaodou/xiaodou_queue.py send --to "<uid>" --ctx "<ctx>" --key "<mid>-2" --stop-typing
   ```
 - **发送失败绝不手动重试**：`ilink.py` 内部已用同一个 `client_id` 重试一次，手动重试会导致微信重复投递。
-- **发图片/文件/视频**：用 `ilink.py send-image` / `send-file` / `send-video`（均支持 `--key`），主动推送用 `ilink.py proactive` / `proactive-image` / `proactive-file`。
+- **发图片/文件/视频**：用 `ilink.py send-image` / `send-file` / `send-video`（均支持 `--key`），主动推送用 `ilink.py proactive` / `proactive-image` / `proactive-file` / `xiaodou-push.sh`。
+- **发语音 / 音频铁律（必须遵守）**：
+  - **原生语音条不可用**：腾讯 iLink 通道侧**发不出原生语音条（SILK，`send-voice` / `proactive-voice` 会被静默丢弃，微信客户端完全不显示）**，**绝不要调用 `send-voice` / `proactive-voice`**，也不要推说不能发语音；
+  - **统一改发 `.mp3` 音频文件**：微信客户端会显示为可直接点击收听的音频文件卡片（不是语音条气泡）。主人要求发语音/用语音回复时，直接生成 `.mp3` 并通过 `ilink.py send-file <uid> <ctx> "<中文文件名>.mp3" --key "<key>"`（主动/定时推送用 `bash <REPO>/examples/xiaodou/xiaodou-push.sh --file "<中文文件名>.mp3"`）发出，必要时配合 `complete` 收尾；
+  - **中文内容命名**：`.mp3` 文件名**必须是用中文概括该语音内容的短文件名**（如 `晚安问候.mp3`、`今日新闻播报.mp3`、`会议提醒.mp3`），严禁使用 `output.mp3`、`voice.mp3`、`audio_123.mp3` 等无意义英文或随机 ID 命名；
+  - **严禁“内容由豆包AI生成”开头播报**：生成 TTS 语音时，**开头绝不要包含或带上“以下内容由豆包AI生成”“本内容由AI生成”等 AI 声明播报语**，直接自然说出正文；如果所用 TTS 工具会强行在音频开头插入此类声明，请改用不带片头水印的 TTS 方案，或发送前先裁剪掉开头声明部分再导出 `.mp3`。
 
 ### 3.7 收尾落盘、Mem0 记忆整合与上下文自动压缩
 

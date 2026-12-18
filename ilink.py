@@ -2858,8 +2858,8 @@ def _media_item(path, up, media_type, playtime_ms=0):
     if media_type == 3:  # VOICE (experimental): audio must be SILK@24kHz
         # NOTE: the iLink channel silently drops outbound voice items —
         # the API returns success but the client never shows them
-        # (verified live 2026-10-22; other SDKs document the same).
-        # Kept for completeness; send audio as FILE (wav) instead.
+        # (verified live; other SDKs document the same).
+        # Kept for completeness; send audio as FILE (.mp3) instead.
         return {"type": 3, "voice_item": {"media": up["media"],
                                           "encode_type": 6,
                                           "bits_per_sample": 16,
@@ -2875,9 +2875,21 @@ def _media_item(path, up, media_type, playtime_ms=0):
                                      "len": str(up["rawsize"])}}
 
 
+def _warn_if_native_voice(media_type):
+    if media_type == 3:
+        print(
+            "WARNING: iLink channel silently drops native SILK voice bubbles; "
+            "send an .mp3 audio file with a descriptive Chinese filename via "
+            "send-file / proactive-file instead.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
     """发送图片/视频/文件（回复模式，需 context_token）。"""
+    _warn_if_native_voice(media_type)
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2970,6 +2982,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
 @_keyed_send_locked
 def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
+    _warn_if_native_voice(media_type)
     s = load_session()
     token = s.get("bot_token")
     if not token:

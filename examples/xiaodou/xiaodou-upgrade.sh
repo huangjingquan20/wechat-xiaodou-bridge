@@ -13,7 +13,7 @@ path = Path(".env.xiaodou")
 if path.is_file() and not path.is_symlink():
     old = path.read_bytes()
     new = old
-    for key, legacy, value in [(b"IDLE", b"600", b"3000"), (b"TOTAL", b"1800|3000", b"6000")]:
+    for key, legacy, value in [(b"IDLE", b"600", b"3000"), (b"TOTAL", b"1800|3000|6000", b"0")]:
         pattern = rb"(?m)^([ \t]*(?:export[ \t]+)?ILINK_WARM_" + key + rb"=)(?:" + legacy + rb")(?=[ \t]*(?:#.*)?\r?$)"
         new = re.sub(pattern, lambda m: m[1] + value, new)
     if new != old:

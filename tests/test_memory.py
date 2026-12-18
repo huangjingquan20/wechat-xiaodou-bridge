@@ -272,7 +272,7 @@ class Mem0CoreTest(unittest.TestCase):
         self.assertTrue(xm.contains_secret("密码: MySecretPass99"))
         # Repository paths must NOT trigger the long-opaque-secret pattern.
         self.assertFalse(xm.contains_secret(
-            "仓库在 /home/user/Doubao/chats/38457887896921346/bridge-work/wechat-xiaodou-bridge"
+            "仓库在 /home/user/Doubao/chats/12345678901234567/bridge-work/wechat-xiaodou-bridge"
         ))
 
     def test_consolidation_add_noop_update_delete_and_history(self):

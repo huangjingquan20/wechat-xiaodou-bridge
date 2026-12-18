@@ -1286,7 +1286,7 @@ if "ILINK_WELCOME_IMAGES" in os.environ:
 else:
     WELCOME_IMAGES = list(DEFAULT_WELCOME_IMAGES)
 WELCOME_FOOTER_MESSAGES = [
-    "顺便说明一下我的能力边界：我只能看到你在这个对话里发给我的消息和小豆里的相关内容，看不到你的朋友圈，也看不到你和别人的聊天记录。",
+    "温馨提示：我只能看到你在这个对话里发给我的消息和小豆里的相关内容，看不到你的朋友圈，也看不到你和别人的聊天记录。",
 ]
 
 

@@ -241,11 +241,11 @@ def get_memory_max_active():
 
 
 def get_warm_max_turns():
-    return _env_int("ILINK_WARM_MAX_TURNS", 10, minimum=2)
+    return _env_int("ILINK_WARM_MAX_TURNS", 30, minimum=2)
 
 
 def get_warm_max_chars():
-    return _env_int("ILINK_WARM_MAX_CHARS", 12000, minimum=500)
+    return _env_int("ILINK_WARM_MAX_CHARS", 36000, minimum=500)
 
 
 def get_memory_history_max():

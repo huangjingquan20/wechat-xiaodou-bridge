@@ -98,7 +98,10 @@ class SubscribeTest(unittest.TestCase):
         for img_path in ilink.WELCOME_IMAGES:
             self.assertTrue(os.path.isfile(img_path), img_path)
         self.assertEqual(len(ilink.WELCOME_FOOTER_MESSAGES), 1)
-        self.assertIn("朋友圈", ilink.WELCOME_FOOTER_MESSAGES[0])
+        self.assertEqual(
+            ilink.WELCOME_FOOTER_MESSAGES[0],
+            "温馨提示：我只能看到你在这个对话里发给我的消息和小豆里的相关内容，看不到你的朋友圈，也看不到你和别人的聊天记录。",
+        )
 
     def test_cli_dispatch(self):
         code, out = run_cmd(ilink.main, ["ilink.py", "subscribe", "o9"])

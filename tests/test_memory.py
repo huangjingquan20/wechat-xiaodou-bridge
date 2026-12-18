@@ -625,6 +625,18 @@ class QueueAndWarmHandoffIntegrationTest(unittest.TestCase):
         r4 = self._run_q("memory", "delete", mem_id)
         self.assertTrue(json.loads(r4.stdout)["deleted"])
 
+    def test_warm_max_defaults(self):
+        orig_turns = os.environ.pop("ILINK_WARM_MAX_TURNS", None)
+        orig_chars = os.environ.pop("ILINK_WARM_MAX_CHARS", None)
+        try:
+            self.assertEqual(xm.get_warm_max_turns(), 30)
+            self.assertEqual(xm.get_warm_max_chars(), 36000)
+        finally:
+            if orig_turns is not None:
+                os.environ["ILINK_WARM_MAX_TURNS"] = orig_turns
+            if orig_chars is not None:
+                os.environ["ILINK_WARM_MAX_CHARS"] = orig_chars
+
 
 class DaemonLlmMemoryIntegrationTest(unittest.TestCase):
     def setUp(self):

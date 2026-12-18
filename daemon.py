@@ -63,6 +63,7 @@ Environment:
                  Chinese assistant persona)
 """
 import contextlib
+import importlib
 import json
 import os
 import signal
@@ -1091,6 +1092,47 @@ def queue_only_step(state_dir, ddir, now=None):
     return "empty", 0
 
 
+def _load_xiaodou_queue():
+    try:
+        return importlib.import_module("examples.xiaodou.xiaodou_queue")
+    except ImportError:
+        return None
+
+
+def _start_schedule_worker(state_dir, ddir, stop_flag, interval_secs=5.0,
+                           runner=None):
+    """Run local scheduled outbox dispatch periodically inside resident daemon."""
+    xq = _load_xiaodou_queue() if runner is None else None
+    run_fn = runner or (xq.run_due_schedules if xq is not None else None)
+    if run_fn is None:
+        return None
+
+    def _worker():
+        sched_path = os.path.join(state_dir, "ilink-scheduled.json")
+        step = 0.5
+        while not stop_flag.get("stop"):
+            try:
+                if os.path.exists(sched_path):
+                    res = run_fn(state_dir, ddir)
+                    if isinstance(res, dict) and (res.get("sent") or res.get("expired")):
+                        print(
+                            f"SCHEDULE_DISPATCH sent={res.get('sent', 0)} "
+                            f"expired={res.get('expired', 0)} "
+                            f"failed={res.get('failed', 0)}",
+                            flush=True,
+                        )
+            except Exception as e:
+                print(f"SCHEDULE_ERROR: {type(e).__name__}: {e}", flush=True)
+            waited = 0.0
+            while waited < interval_secs and not stop_flag.get("stop"):
+                time.sleep(min(step, interval_secs - waited))
+                waited += step
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    return t
+
+
 def run_queue_only():
     """Resident production receiver loop for Xiaodou (daemon.py --queue-only)."""
     state_dir = hook_state_dir()
@@ -1123,6 +1165,7 @@ def run_queue_only():
         f"data={ddir}, state={state_dir})",
         flush=True,
     )
+    _start_schedule_worker(state_dir, ddir, stop_flag)
     try:
         while not stop_flag["stop"]:
             outcome, _ = queue_only_step(state_dir, ddir)
@@ -1147,6 +1190,7 @@ def run_queue_only():
             noticed_expired = False
             backoff = 1
     finally:
+        stop_flag["stop"] = True
         try:
             if os.path.exists(pid_path):
                 with open(pid_path, "r", encoding="utf-8") as f:
@@ -1179,6 +1223,7 @@ def main():
         return
     state_dir = hook_state_dir()
     pid_path = os.path.join(state_dir, RECEIVER_PID_NAME)
+    llm_stop_flag = {"stop": False}
     if llm:
         os.makedirs(state_dir, exist_ok=True)
         try:
@@ -1187,6 +1232,7 @@ def main():
         except OSError:
             pass
         _touch_receiver_heartbeat(state_dir)
+        _start_schedule_worker(state_dir, os.environ.get("ILINK_DATA_DIR") or DATA_DIR, llm_stop_flag)
     backoff = 1
     handle_failures = 0
     noticed_expired = False
@@ -1261,6 +1307,7 @@ def main():
                 if not commit_batch(c):
                     break
     finally:
+        llm_stop_flag["stop"] = True
         if llm:
             try:
                 if os.path.exists(pid_path):

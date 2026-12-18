@@ -57,6 +57,7 @@
 | `xiaodou-receiver.sh` | 管理后台收信进程（支持 `XIAODOU_RECEIVER_MODE=queue\|llm`，`ensure`/`start`/`stop`/`restart`/`status`） |
 | `xiaodou-check.sh` | 接力棒守候 / 快检入口（支持分段 `continue_check` + `--continue`、平滑交棒、`--no-wait`） |
 | `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认由队列落盘触发，0.5s 轮询兜底、50 分钟空闲 `3000s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
+| `xiaodou-push.sh` | 一键主动推送文本/图片/文件/视频给主 Owner，支持 `--key` 幂等并自动写入 `chatlog.md` |
 | `xiaodou-monitor.sh` | 1 小时 `Monitor` 严格只读巡检脚本（不留常驻子进程，输出单行 JSON `{"decision":"silent"|"wake",...}`） |
 | `xiaodou_queue.py` | 原子队列、锁、发前连发合并、安全发送、聊天落盘与共享记忆 CLI（纯 Python 标准库） |
 | `xiaodou_latency.py` | 本地记录文本首回复的分段耗时并计算分位数。缺少此模块时仍可认领和发送消息 |
@@ -187,6 +188,7 @@ ILINK_WARM_MAX_TURNS=30              # 单次热态连聊最多承接多少轮�
 ILINK_WARM_MAX_CHARS=36000           # 单次热态连聊累计字数上限
 LLM_RECENT_MSGS=6                    # --llm 模式每次随请求发送的最近消息条数
 LLM_MSG_MAX_CHARS=600                # --llm 模式单条历史消息最大字符数
+ILINK_SCHEDULE_GRACE_SECS=3600       # 本地定时提醒过期宽限期（秒）；超期的一次性提醒跳过不误发，每日任务顺延明天
 ```
 
 ## 共享锁与防重机制

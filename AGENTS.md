@@ -212,6 +212,7 @@ bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 
 - **支持渲染**：多级标题、粗体、斜体（英文明显）、行内代码、代码块（带语言标签/复制按钮/高亮）、列表、链接、表格、删除线、引用、分割线。
 - **禁止使用**：任务列表（会退化成字面 `[ ]` / `[x]`）、Markdown 图片语法 `![](...)`（只剩 alt 文字，发图请改用 `ilink.py send-image`）、`$...$` 数学公式（定界符被剥掉原样显示）。
+- **使用真实换行**：组织发送正文或调用 `xiaodou-push.sh` / `send` 时务必使用真实换行（例如 `<<'EOF'`），绝不要把换行转义成字面 `\n` 发给主人。
 
 ### 普通单气泡文本快速回复（优先使用）
 
@@ -279,7 +280,30 @@ EOF
 - 若返回的 JSON 中包含 `"warm_handoff": true`，表示达到上下文阈值或需要切换发信人——**立即停止调用 `xiaodou-warm-wait.sh` 并结束本轮**。
 - 主聊天可随时读取 `chatlog.md` / `memory-store.json` / `memory-summary.json`，或用 `xiaodou_queue.py memory search "<关键词>"` 检索历史，也可把近期主聊天决定写入 `$ILINK_HOOK_STATE_DIR/shared-context.md`（首部带 `version: N` 和 `updated_at: 2026-...+08:00`）同步给微信冷启动。
 
-### 3.8 告警闭环与更新说明
+### 3.8 定时提醒与定时主动推微信契约（必须遵守）
+
+- **核心硬规则**：**凡是主人在微信里交代的定时任务/提醒，或主人明确要求推到微信的定时消息，必须走微信桥接发送，严禁只建一个只在豆包主会话回复的普通 Cron！**（主会话普通 Cron 到点后只会停在主聊天里，微信收不到任何消息。）
+- **场景 A：动态内容定时推送（每日新闻、天气、热搜、检索汇总等需要小豆思考的任务）**：
+  - 使用 `create_cron_job` 定时唤醒（间隔仍需满足 `>= 3600` 秒），但在 Cron 的执行指令末尾**必须明确要求调用一键推送脚本 `xiaodou-push.sh`** 把整理好的正文直接发到主人微信（会自动解析 `owner.json`、支持 `--key` 幂等防重、并同步记入 `chatlog.md` 方便主人后续在微信追问细节）：
+    ```bash
+    bash <REPO>/examples/xiaodou/xiaodou-push.sh --key "<task>-$(date +%F)" <<'EOF'
+    整理好的正文（使用真实换行，不要写字面 \n）
+    EOF
+    ```
+  - 若主人此前在豆包主会话已经建过类似 Cron（如每日早间新闻）并要求改成发微信，直接修改该现有 Cron 的提示词，在末尾补上上述 `xiaodou-push.sh` 发送步骤即可，无需改动登录态或接力棒 Cron。
+- **场景 B：固定内容定时提醒（“10 分钟后提醒我关火”、“明早 9 点叫我开会”、“每天 21 点提醒吃药”）**：
+  - 直接写入本仓库自带的本地定时外发队列 `state/ilink-scheduled.json`（**不受小豆平台 Cron 最小 1 小时间隔限制，支持任意秒/分钟级提醒**；常驻 `daemon.py` 后台每 5 秒自动检测，到点自动推送到主人微信并写入 `chatlog.md`）：
+    ```bash
+    source <REPO>/examples/xiaodou/env.sh
+    python3 <REPO>/examples/xiaodou/xiaodou_queue.py schedule add --in 10m --text "10 分钟到了，记得关火！"
+    python3 <REPO>/examples/xiaodou/xiaodou_queue.py schedule add --at "2026-12-19 09:00" --text "早上 9 点到了，记得开会。"
+    python3 <REPO>/examples/xiaodou/xiaodou_queue.py schedule add --daily "09:00" --text "早安，记得喝水吃药～"
+    python3 <REPO>/examples/xiaodou/xiaodou_queue.py schedule list
+    python3 <REPO>/examples/xiaodou/xiaodou_queue.py schedule cancel <job_id>
+    ```
+  - 写入后在回复主人时确认已设定好具体时间点；注意先确保常驻收信引擎存活（`bash <REPO>/examples/xiaodou/xiaodou-receiver.sh ensure`）。
+
+### 3.9 告警闭环与更新说明
 
 - **告警处理**：遇到 `alerts` 数组时用一句话向主聊天汇报，绝不替漏掉的提醒“补发”：
   - `token_expired`：提醒主人重新扫码（首次报一次，未恢复每小时复报一次）。
@@ -296,7 +320,7 @@ EOF
 1. 微信端迅速出现“正在输入...”提示；
 2. 唤醒后（或在 `xiaodou-warm-wait.sh` 热态窗口内约 5–15 秒）收到自然回复；
 3. 紧接着再连发 2 条消息，确认能走热态守候快速合并回复；
-4. 测试主动推送：`source <REPO>/examples/xiaodou/env.sh && printf '%s' '主动推送测试' | python3 ilink.py proactive <owner_id> -`。
+4. 测试主动推送：`bash <REPO>/examples/xiaodou/xiaodou-push.sh --text '主动推送测试'`（或 `source <REPO>/examples/xiaodou/env.sh && printf '%s' '主动推送测试' | python3 ilink.py proactive <owner_id> -`）。
 
 常用排障与自检命令（先 `source <REPO>/examples/xiaodou/env.sh`）：
 

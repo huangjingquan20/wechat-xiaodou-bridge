@@ -91,4 +91,8 @@ export ILINK_WARM_MAX_CHARS="${ILINK_WARM_MAX_CHARS:-36000}"
 export LLM_RECENT_MSGS="${LLM_RECENT_MSGS:-6}"
 export LLM_MSG_MAX_CHARS="${LLM_MSG_MAX_CHARS:-600}"
 
+# Local scheduled WeChat push grace window (seconds): missed one-shot reminders
+# older than this are dropped instead of firing hours late; daily jobs advance.
+export ILINK_SCHEDULE_GRACE_SECS="${ILINK_SCHEDULE_GRACE_SECS:-3600}"
+
 mkdir -p "$ILINK_DATA_DIR" "$ILINK_HOOK_STATE_DIR"

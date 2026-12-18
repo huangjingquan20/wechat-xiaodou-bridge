@@ -16,9 +16,11 @@ from datetime import datetime, timedelta, timezone
 import json
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import time
+import uuid
 
 try:
     import fcntl
@@ -56,12 +58,16 @@ POLL_LOG_NAME = "poll.log"
 SHARED_CONTEXT_NAME = "shared-context.md"
 MEMORY_EVENTS_NAME = "memory-events.jsonl"
 CHATLOG_NAME = "chatlog.md"
+SCHEDULE_NAME = "ilink-scheduled.json"
+SCHEDULE_RUN_LOCK_NAME = "ilink-schedule-run.lock"
 
 PROCESSING_STALE_SECS = 600
 WARM_HEARTBEAT_FRESH_SECS = 45
 POLL_ERROR_ALERT_SECS = 600
 ALERT_REPEAT_SECS = 3600
 MEMORY_EVENTS_MAX_LINES = 200
+SCHEDULE_GRACE_SECS_DEFAULT = 3600
+SCHEDULE_MAX_RETRIES = 5
 
 
 def get_data_dir():
@@ -428,6 +434,40 @@ def load_cold_context(state_dir, ddir, chatlog_lines=30,
     }
 
 
+def get_primary_owner(ddir):
+    """Return the primary allowlisted owner_id from data/owner.json, or ''."""
+    try:
+        with open(os.path.join(ddir, "owner.json"), "r", encoding="utf-8") as f:
+            owners = json.load(f)
+        if not isinstance(owners, dict):
+            return ""
+        primary = owners.get("owner_id") or (owners.get("owner_ids") or [""])[0]
+        return str(primary or "").strip()
+    except Exception:
+        return ""
+
+
+def _append_chatlog_lines(ddir, user_text="", bot_text=""):
+    if not user_text and not bot_text:
+        return 0
+    os.makedirs(ddir, exist_ok=True)
+    chatlog_path = os.path.join(ddir, CHATLOG_NAME)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    lines = []
+    if user_text:
+        clean_u = " ".join(str(user_text).splitlines()).strip()
+        if clean_u:
+            lines.append(f"[{stamp}] 用户：{clean_u}\n")
+    if bot_text:
+        clean_b = " ".join(str(bot_text).splitlines()).strip()
+        if clean_b:
+            lines.append(f"[{stamp}] 我：{clean_b}\n")
+    if lines:
+        with open(chatlog_path, "a", encoding="utf-8") as f:
+            f.writelines(lines)
+    return len(lines)
+
+
 def _sender_dirs(state_dir, ddir, uid):
     """Keep the bound owner's existing files. Isolate additional accounts."""
     try:
@@ -570,23 +610,8 @@ def complete_processing(state_dir, ddir, user_text=None, bot_text=None,
 
     state_dir, ddir = _sender_dirs(state_dir, ddir, sender)
     chatlog_written = 0
-    if write_chatlog and (user_text or bot_text):
-        os.makedirs(ddir, exist_ok=True)
-        chatlog_path = os.path.join(ddir, CHATLOG_NAME)
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-        lines = []
-        if user_text:
-            clean_u = " ".join(str(user_text).splitlines()).strip()
-            if clean_u:
-                lines.append(f"[{stamp}] 用户：{clean_u}\n")
-        if bot_text:
-            clean_b = " ".join(str(bot_text).splitlines()).strip()
-            if clean_b:
-                lines.append(f"[{stamp}] 我：{clean_b}\n")
-        if lines:
-            with open(chatlog_path, "a", encoding="utf-8") as f:
-                f.writelines(lines)
-            chatlog_written = len(lines)
+    if write_chatlog:
+        chatlog_written = _append_chatlog_lines(ddir, user_text=user_text, bot_text=bot_text)
 
     events_written = 0
     if events:
@@ -1348,6 +1373,352 @@ def cmd_reply(state, data, payload):
         _unlock_and_close(lock)
 
 
+def proactive_push(state_dir, ddir, text=None, to_user_id=None, key=None,
+                   image=None, file_path=None, video=None, write_chatlog=True):
+    """Push a proactive message or media item directly to an allowlisted owner."""
+    target = str(to_user_id or "").strip() or get_primary_owner(ddir)
+    if not target:
+        return {"ok": False, "code": 1, "error": "NO_OWNER: owner.json missing or empty"}
+
+    media_specs = [(flag, path) for flag, path in (
+        ("proactive-image", image),
+        ("proactive-file", file_path),
+        ("proactive-video", video),
+    ) if path]
+    if len(media_specs) > 1:
+        return {"ok": False, "code": 2, "error": "INVALID_ARGS: specify at most one of image/file/video"}
+
+    scope, sender_ddir = _sender_dirs(state_dir, ddir, target)
+    scoped_key = None
+    if key:
+        scoped_key = key if scope == state_dir else os.path.basename(scope) + ":" + key
+
+    env = dict(os.environ)
+    env["ILINK_DATA_DIR"] = ddir
+    env["ILINK_HOOK_STATE_DIR"] = state_dir
+
+    if media_specs:
+        subcmd, mpath = media_specs[0]
+        if not os.path.isfile(mpath):
+            return {"ok": False, "code": 1, "error": f"MEDIA_NOT_FOUND: {mpath}"}
+        cmd = [sys.executable, get_client_path(), subcmd, target, mpath]
+        if scoped_key:
+            cmd.extend(["--key", scoped_key])
+        stdin_text = None
+        summary = f"[{subcmd}: {os.path.basename(mpath)}]"
+    else:
+        body = "" if text is None else str(text)
+        stripped = body.strip()
+        if not stripped or stripped.startswith("--"):
+            return {
+                "ok": False,
+                "code": 2,
+                "error": "SEND_REJECTED: empty text or text starts with '--'",
+            }
+        cmd = [sys.executable, get_client_path(), "proactive", target, "-"]
+        if scoped_key:
+            cmd.extend(["--key", scoped_key])
+        stdin_text = body
+        summary = body if len(body) <= 300 else body[:297] + "..."
+
+    r = subprocess.run(cmd, input=stdin_text, text=True, capture_output=True,
+                       timeout=120, env=env)
+    stdout = (r.stdout or "").strip()
+    stderr = (r.stderr or "").strip()
+    already_sent = "SEND_ALREADY_SENT" in stdout
+    chatlog_written = 0
+    if r.returncode == 0 and not already_sent and write_chatlog:
+        chatlog_written = _append_chatlog_lines(sender_ddir, bot_text=summary)
+    return {
+        "ok": r.returncode == 0,
+        "code": r.returncode,
+        "to": target,
+        "already_sent": already_sent,
+        "chatlog_written": chatlog_written,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def cmd_push(state_dir, ddir, args):
+    has_media = bool(args.image or args.file_path or args.video)
+    text = args.text
+    if not has_media and text is None:
+        text = sys.stdin.read()
+    elif text == "-":
+        text = sys.stdin.read()
+    res = proactive_push(
+        state_dir, ddir,
+        text=text,
+        to_user_id=args.to,
+        key=args.key,
+        image=args.image,
+        file_path=args.file_path,
+        video=args.video,
+        write_chatlog=not args.no_chatlog,
+    )
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("ok") else (res.get("code") or 1)
+
+
+_REL_DURATION_RE = re.compile(r"^\s*(?:(?P<all>\d+)|(?:(?:\d+[dhms]\s*)+))\s*$", re.IGNORECASE)
+_REL_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
+_REL_UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def _parse_relative_secs(spec):
+    raw = str(spec or "").strip()
+    if not raw or not _REL_DURATION_RE.match(raw):
+        raise ValueError(f"invalid relative delay: {spec!r}")
+    if raw.isdigit():
+        secs = int(raw)
+    else:
+        secs = sum(int(num) * _REL_UNITS[unit.lower()]
+                   for num, unit in _REL_TOKEN_RE.findall(raw))
+    if secs <= 0:
+        raise ValueError(f"delay must be > 0: {spec!r}")
+    return secs
+
+
+def _parse_at_timestamp(spec, now=None):
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("empty timestamp")
+    norm = raw.replace(" ", "T", 1) if len(raw) >= 16 and raw[10] == " " else raw
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    dt = datetime.fromisoformat(norm)
+    if dt.tzinfo is None:
+        return int(dt.timestamp())
+    return int(dt.timestamp())
+
+
+def _next_daily_timestamp(hhmm, after_ts):
+    raw = str(hhmm or "").strip()
+    m = re.match(r"^(\d{1,2}):(\d{2})$", raw)
+    if not m:
+        raise ValueError(f"invalid daily time HH:MM: {hhmm!r}")
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"invalid daily time HH:MM: {hhmm!r}")
+    base = datetime.fromtimestamp(int(after_ts))
+    cand = base.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if int(cand.timestamp()) <= int(after_ts):
+        next_day = base.date() + timedelta(days=1)
+        cand = datetime(next_day.year, next_day.month, next_day.day, hh, mm, 0)
+    return int(cand.timestamp())
+
+
+def _format_local_ts(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts)))
+
+
+def _read_schedules_unlocked(state_dir):
+    path = os.path.join(state_dir, SCHEDULE_NAME)
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        jobs = data.get("jobs") if isinstance(data, dict) else []
+        return [j for j in jobs if isinstance(j, dict)] if isinstance(jobs, list) else []
+    except Exception:
+        return []
+
+
+def _write_schedules_unlocked(state_dir, jobs):
+    path = os.path.join(state_dir, SCHEDULE_NAME)
+    if jobs:
+        _atomic_json_write(path, {"jobs": jobs})
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+
+
+def add_scheduled_message(state_dir, ddir, text, due_at=None, delay_secs=None,
+                          daily=None, to_user_id=None, label="", now=None):
+    """Queue a one-shot or daily scheduled WeChat proactive push."""
+    cur_now = int(time.time()) if now is None else int(now)
+    body = "" if text is None else str(text)
+    if not body.strip() or body.strip().startswith("--"):
+        raise ValueError("empty text or text starts with '--'")
+
+    target = str(to_user_id or "").strip() or get_primary_owner(ddir)
+    if not target:
+        raise ValueError("NO_OWNER: owner.json missing or empty")
+
+    specs = sum(x is not None and str(x).strip() != "" for x in (due_at, delay_secs, daily))
+    if specs != 1:
+        raise ValueError("specify exactly one of due_at (--at), delay_secs (--in), or daily (--daily)")
+
+    daily_str = ""
+    if daily is not None and str(daily).strip():
+        raw_d = str(daily).strip()
+        ts = _next_daily_timestamp(raw_d, cur_now)
+        dt = datetime.fromtimestamp(ts)
+        daily_str = f"{dt.hour:02d}:{dt.minute:02d}"
+    elif delay_secs is not None and str(delay_secs).strip() != "":
+        secs = int(delay_secs) if isinstance(delay_secs, int) else _parse_relative_secs(delay_secs)
+        if secs <= 0:
+            raise ValueError("delay must be > 0")
+        ts = cur_now + secs
+    else:
+        ts = _parse_at_timestamp(due_at, now=cur_now)
+
+    job = {
+        "id": f"sched-{uuid.uuid4().hex[:8]}",
+        "to": target,
+        "text": body,
+        "due_at": int(ts),
+        "daily": daily_str,
+        "label": str(label or "").strip(),
+        "created_at": cur_now,
+        "retries": 0,
+        "retry_after": 0,
+    }
+    with queue_lock(state_dir):
+        jobs = _read_schedules_unlocked(state_dir)
+        jobs.append(job)
+        jobs.sort(key=lambda j: int(j.get("due_at") or 0))
+        _write_schedules_unlocked(state_dir, jobs)
+    out = dict(job)
+    out["due_local"] = _format_local_ts(job["due_at"])
+    return out
+
+
+def list_scheduled_messages(state_dir):
+    with queue_lock(state_dir):
+        jobs = _read_schedules_unlocked(state_dir)
+    jobs.sort(key=lambda j: int(j.get("due_at") or 0))
+    out = []
+    for j in jobs:
+        row = dict(j)
+        if row.get("due_at"):
+            row["due_local"] = _format_local_ts(row["due_at"])
+        out.append(row)
+    return out
+
+
+def cancel_scheduled_message(state_dir, job_id):
+    target_id = str(job_id or "").strip()
+    if not target_id:
+        return {"ok": False, "removed": False, "id": ""}
+    with queue_lock(state_dir):
+        jobs = _read_schedules_unlocked(state_dir)
+        kept = [j for j in jobs if j.get("id") != target_id]
+        removed = len(kept) != len(jobs)
+        if removed:
+            _write_schedules_unlocked(state_dir, kept)
+    return {"ok": True, "removed": removed, "id": target_id}
+
+
+def _advance_or_drop_job(job, cur_now):
+    daily = str(job.get("daily") or "").strip()
+    if not daily:
+        return None
+    nxt = dict(job)
+    nxt["due_at"] = _next_daily_timestamp(daily, cur_now)
+    nxt["retries"] = 0
+    nxt["retry_after"] = 0
+    return nxt
+
+
+def run_due_schedules(state_dir, ddir, now=None, grace_secs=None, pusher=None):
+    """Fire any due scheduled messages from state/ilink-scheduled.json."""
+    sched_path = os.path.join(state_dir, SCHEDULE_NAME)
+    if not os.path.exists(sched_path) or os.path.getsize(sched_path) == 0:
+        return {"checked": 0, "sent": 0, "expired": 0, "failed": 0}
+
+    lock_f = _try_acquire_nb_lock(os.path.join(state_dir, SCHEDULE_RUN_LOCK_NAME))
+    if lock_f is None:
+        return {"checked": 0, "sent": 0, "expired": 0, "failed": 0, "busy": True}
+
+    cur_now = int(time.time()) if now is None else int(now)
+    if grace_secs is None:
+        try:
+            grace_secs = max(0, int(os.environ.get(
+                "ILINK_SCHEDULE_GRACE_SECS", str(SCHEDULE_GRACE_SECS_DEFAULT)
+            )))
+        except ValueError:
+            grace_secs = SCHEDULE_GRACE_SECS_DEFAULT
+    push_fn = pusher or proactive_push
+
+    try:
+        with queue_lock(state_dir):
+            jobs = _read_schedules_unlocked(state_dir)
+        if not jobs:
+            return {"checked": 0, "sent": 0, "expired": 0, "failed": 0}
+
+        due_jobs = [
+            dict(j) for j in jobs
+            if int(j.get("due_at") or 0) <= cur_now
+            and int(j.get("retry_after") or 0) <= cur_now
+        ]
+        if not due_jobs:
+            return {"checked": len(jobs), "sent": 0, "expired": 0, "failed": 0}
+
+        sent = 0
+        expired = 0
+        failed = 0
+        outcomes = {}  # id -> None (drop) or updated job dict
+
+        for job in due_jobs:
+            jid = str(job.get("id") or "")
+            due_at = int(job.get("due_at") or 0)
+            daily = str(job.get("daily") or "").strip()
+
+            if grace_secs > 0 and (cur_now - due_at) > grace_secs:
+                expired += 1
+                _append_poll_log(
+                    ddir,
+                    f"SCHEDULE_EXPIRED id={jid} due={due_at} now={cur_now} daily={daily or 'no'}",
+                )
+                outcomes[jid] = _advance_or_drop_job(job, cur_now)
+                continue
+
+            res = push_fn(
+                state_dir, ddir,
+                text=job.get("text", ""),
+                to_user_id=job.get("to"),
+                key=f"sched-{jid}-{due_at}",
+            )
+            if res.get("ok"):
+                sent += 1
+                outcomes[jid] = _advance_or_drop_job(job, cur_now)
+            else:
+                failed += 1
+                retries = int(job.get("retries") or 0) + 1
+                if retries >= SCHEDULE_MAX_RETRIES:
+                    _append_poll_log(
+                        ddir,
+                        f"SCHEDULE_FAILED_MAX id={jid} err={res.get('error') or res.get('stderr') or res.get('stdout')}",
+                    )
+                    outcomes[jid] = _advance_or_drop_job(job, cur_now)
+                else:
+                    nxt = dict(job)
+                    nxt["retries"] = retries
+                    nxt["retry_after"] = cur_now + 60
+                    outcomes[jid] = nxt
+
+        with queue_lock(state_dir):
+            latest = _read_schedules_unlocked(state_dir)
+            merged = []
+            for j in latest:
+                jid = str(j.get("id") or "")
+                if jid in outcomes:
+                    upd = outcomes[jid]
+                    if upd is not None:
+                        merged.append(upd)
+                else:
+                    merged.append(j)
+            merged.sort(key=lambda j: int(j.get("due_at") or 0))
+            _write_schedules_unlocked(state_dir, merged)
+
+        return {"checked": len(jobs), "sent": sent, "expired": expired, "failed": failed}
+    finally:
+        _unlock_and_close(lock_f)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="xiaodou_queue.py",
@@ -1389,6 +1760,29 @@ def main(argv=None):
     p_send.add_argument("--key", required=True)
     p_send.add_argument("--text", default=None, help="Optional inline text (default stdin)")
     p_send.add_argument("--stop-typing", action="store_true")
+
+    p_push = sub.add_parser("push", help="Proactive push to owner (resolves owner.json automatically)")
+    p_push.add_argument("--to", default=None, help="Target user_id (defaults to primary owner)")
+    p_push.add_argument("--text", default=None, help="Text body (default stdin, or pass '-')")
+    p_push.add_argument("--key", default=None, help="Optional idempotency key")
+    p_push.add_argument("--image", default=None, help="Send an image file instead of text")
+    p_push.add_argument("--file", dest="file_path", default=None, help="Send a file attachment instead of text")
+    p_push.add_argument("--video", default=None, help="Send a video file instead of text")
+    p_push.add_argument("--no-chatlog", action="store_true", help="Do not append push summary to chatlog.md")
+
+    p_sched = sub.add_parser("schedule", help="Manage local scheduled WeChat proactive pushes")
+    sched_sub = p_sched.add_subparsers(dest="sched_cmd", required=True)
+    p_sa = sched_sub.add_parser("add", help="Schedule a one-shot or daily WeChat push")
+    p_sa.add_argument("--in", dest="delay", default=None, help="Relative delay (e.g. 10m, 1h30m, 300)")
+    p_sa.add_argument("--at", default=None, help="Local timestamp 'YYYY-MM-DD HH:MM' or ISO8601")
+    p_sa.add_argument("--daily", default=None, help="Daily local time 'HH:MM'")
+    p_sa.add_argument("--text", default=None, help="Reminder text (default stdin, or pass '-')")
+    p_sa.add_argument("--to", default=None, help="Target user_id (defaults to primary owner)")
+    p_sa.add_argument("--label", default="", help="Optional human label")
+    sched_sub.add_parser("list", help="List pending scheduled WeChat pushes")
+    p_sc = sched_sub.add_parser("cancel", help="Cancel a scheduled push by ID")
+    p_sc.add_argument("job_id")
+    sched_sub.add_parser("run-due", help="Immediately dispatch any due scheduled pushes")
 
     p_comp = sub.add_parser("complete", help="Clear processing & append chatlog/events")
     p_comp.add_argument("--user-text", default="")
@@ -1469,6 +1863,36 @@ def main(argv=None):
         return cmd_reply(state_dir, ddir, json.load(sys.stdin))
     if args.cmd == "send":
         return cmd_send(args)
+    if args.cmd == "push":
+        return cmd_push(state_dir, ddir, args)
+    if args.cmd == "schedule":
+        if args.sched_cmd == "add":
+            text = args.text
+            if text is None or text == "-":
+                text = sys.stdin.read()
+            try:
+                job = add_scheduled_message(
+                    state_dir, ddir, text,
+                    due_at=args.at, delay_secs=args.delay,
+                    daily=args.daily, to_user_id=args.to, label=args.label,
+                )
+            except ValueError as e:
+                print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+                return 2
+            print(json.dumps({"ok": True, "job": job}, ensure_ascii=False))
+            return 0
+        if args.sched_cmd == "list":
+            jobs = list_scheduled_messages(state_dir)
+            print(json.dumps({"ok": True, "count": len(jobs), "jobs": jobs}, ensure_ascii=False))
+            return 0
+        if args.sched_cmd == "cancel":
+            res = cancel_scheduled_message(state_dir, args.job_id)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("removed") else 1
+        if args.sched_cmd == "run-due":
+            res = run_due_schedules(state_dir, ddir)
+            print(json.dumps({"ok": True, **res}, ensure_ascii=False))
+            return 0
     if args.cmd == "complete":
         user_text = args.user_text
         bot_text = args.bot_text

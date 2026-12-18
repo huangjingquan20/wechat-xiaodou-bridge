@@ -459,7 +459,7 @@ def _save_remaining(path, rest):
             os.remove(path)
 
 
-def claim_pending(state_dir, ddir, now=None, cold=False, session=None):
+def claim_pending(state_dir, ddir, now=None, cold=False, session=None, expected_sender=None):
     """Atomically move pending -> processing under queue lock and touch lease."""
     del session  # accepted for CLI compatibility; no brittle session-token fencing
     if now is None:
@@ -474,6 +474,10 @@ def claim_pending(state_dir, ddir, now=None, cold=False, session=None):
         msgs, _ = _read_queue_strict(pending_path, ddir=ddir)
         if not msgs:
             return {"claimed": False, "reason": "empty"}
+        if expected_sender and msgs[0].get("from_user_id") != expected_sender:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(state_dir, WARM_NAME))
+            return {"claimed": False, "reason": "sender_changed"}
         if cold:
             if warm_alive(state_dir, now):
                 return {"claimed": False, "reason": "warm_worker_active"}
@@ -859,13 +863,18 @@ def cmd_check(args):
     continuing = bool(getattr(args, "continuing", False))
     handoff_wait = max(0.5, float(getattr(args, "handoff_wait", 6.0) or 6.0))
 
+    # A standby Cron stays available when a warm worker expires or hands off.
+    standby = {"idle"}
+    if total_secs > 0 and wait_secs > 0:
+        standby.update(("warm_worker_active", "processing_in_flight"))
+
     res = _check_once(
         state_dir, ddir,
         auto_claim=args.auto_claim,
         chatlog_lines=args.chatlog_lines,
         shared_max_age_hours=args.shared_max_age_hours,
     )
-    if res["action"] != "no_work" or res.get("reason") != "idle" or wait_secs <= 0:
+    if res["action"] != "no_work" or res.get("reason") not in standby or wait_secs <= 0:
         print(json.dumps(res, ensure_ascii=False))
         return 0
 
@@ -903,13 +912,13 @@ def cmd_check(args):
                         ensure_ascii=False,
                     ))
                     return 0
-                my_owner = str(data["owner"])
                 relay_until = int(data["until"])
                 data["heartbeat"] = now
                 _write_cron_relay(state_dir, data)
-        except Exception:
-            _unlock_and_close(lock_f)
-            raise
+                my_owner = str(data["owner"])
+        finally:
+            if not my_owner:
+                _unlock_and_close(lock_f)
     else:
         my_owner = f"relay-{os.getpid()}-{int(time.time() * 1000)}-{os.urandom(3).hex()}"
         lock_f = _try_acquire_nb_lock(wait_lock_path)
@@ -927,7 +936,7 @@ def cmd_check(args):
                     chatlog_lines=args.chatlog_lines,
                     shared_max_age_hours=args.shared_max_age_hours,
                 )
-                if res["action"] != "no_work" or res.get("reason") != "idle":
+                if res["action"] != "no_work" or res.get("reason") not in standby:
                     print(json.dumps(res, ensure_ascii=False))
                     return 0
                 lock_f = _try_acquire_nb_lock(wait_lock_path)
@@ -967,7 +976,7 @@ def cmd_check(args):
                 chatlog_lines=args.chatlog_lines,
                 shared_max_age_hours=args.shared_max_age_hours,
             )
-            if res["action"] != "no_work" or res.get("reason") != "idle":
+            if res["action"] != "no_work" or res.get("reason") not in standby:
                 _clear_cron_relay_if_owner(state_dir, my_owner)
                 res["waited_secs"] = round(time.monotonic() - start, 2)
                 print(json.dumps(res, ensure_ascii=False))
@@ -1235,6 +1244,53 @@ def cmd_send(args):
     return r.returncode
 
 
+def cmd_reply(state, data, payload):
+    """One single-bubble reply. Never send a draft for an outdated batch."""
+    text = payload.get("text")
+    events = payload.get("events", [])
+    if (not isinstance(text, str) or not text.strip() or text.strip().startswith("--")
+            or not isinstance(events, list) or not all(isinstance(e, dict) for e in events)):
+        print(json.dumps({"action": "invalid_reply"}))
+        return 2
+    lock = _try_acquire_nb_lock(os.path.join(state, "ilink-reply.lock"))
+    if lock is None:
+        print(json.dumps({"action": "busy"}))
+        return 1
+    try:
+        path = os.path.join(state, PROCESSING_NAME)
+        with queue_lock(state):
+            msgs, _ = _read_queue_strict(path, quarantine=False)
+            batch = _summarize_batch(msgs)
+            if (not batch["first_message_id"] or not batch["latest_context_token"]
+                    or not batch["from_user_id"] or any(payload.get(k) != batch[k]
+                        for k in ("from_user_id", "first_message_id", "count"))):
+                print(json.dumps({"action": "stale_batch"}))
+                return 1
+            _touch_file(path)
+        check = recheck_and_merge(state, data)
+        if check.get("has_new"):
+            check.pop("new_msgs", None)
+            print(json.dumps({"action": "revise", "batch": check}, ensure_ascii=False))
+            return 0
+        if check.get("reason") == "not_claimed":
+            return 1
+        args = argparse.Namespace(text=text, to=batch["from_user_id"],
+                                  ctx=batch["latest_context_token"],
+                                  key=batch["first_message_id"], stop_typing=True)
+        # Keep stdout a single machine-readable result.
+        with contextlib.redirect_stdout(sys.stderr):
+            rc = cmd_send(args)
+        if rc:
+            print(json.dumps({"action": "send_failed"}))
+            return rc
+        result = complete_processing(state, data, user_text=payload.get("user_text"),
+                                     bot_text=payload.get("bot_text") or text, events=events)
+        print(json.dumps({"action": "sent", **result}, ensure_ascii=False))
+        return 0
+    finally:
+        _unlock_and_close(lock)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="xiaodou_queue.py",
@@ -1260,6 +1316,7 @@ def main(argv=None):
     claim.add_argument("--session")
     sub.add_parser("touch", help="Refresh processing lease timestamp")
     sub.add_parser("recheck", help="Merge newly arrived pending msgs into processing")
+    sub.add_parser("reply", help="Recheck, send one text and complete from stdin JSON")
     p_latency = sub.add_parser("latency", help="Local first-reply timing percentiles in ms")
     p_latency.add_argument("--limit", type=int, default=100)
     p_latency.add_argument("--mode", choices=("cold", "warm", "llm"))
@@ -1351,6 +1408,8 @@ def main(argv=None):
             ensure_ascii=False,
         ))
         return 0
+    if args.cmd == "reply":
+        return cmd_reply(state_dir, ddir, json.load(sys.stdin))
     if args.cmd == "send":
         return cmd_send(args)
     if args.cmd == "complete":

@@ -1,5 +1,6 @@
 """Segmented warm wait helper for Xiaodou (no brittle session-token fencing)."""
 import argparse
+import json
 import contextlib
 import os
 import time
@@ -99,5 +100,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--continue", dest="continuing", action="store_true")
     parser.add_argument("--session", default=None)
+    parser.add_argument("--auto-claim", metavar="CURRENT_SENDER")
     args = parser.parse_args()
-    print(wait(q.get_state_dir(), args.continuing, args.session))
+    state = q.get_state_dir()
+    status = wait(state, args.continuing, args.session)
+    if args.auto_claim and status == "NEW_MESSAGES":
+        batch = q.claim_pending(state, q.get_data_dir(), expected_sender=args.auto_claim)
+        print(json.dumps({"action": "work" if batch["claimed"] else "no_work",
+                          "batch": batch}, ensure_ascii=False))
+    else:
+        print(status)

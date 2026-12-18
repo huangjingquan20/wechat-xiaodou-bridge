@@ -106,18 +106,18 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
     1. 立即执行 `bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait` 一步原子认领并加载冷启动上下文；
     2. 若输出 `action == "work"`，按第 3 节「单批消息处理契约」完成思考、发前 `recheck`、幂等发送与 `complete` 落盘；
     3. 若 `complete` 输出 `warm_handoff == true`，**不要再运行 `xiaodou-warm-wait.sh`**，直接安静结束本轮（系统已完成摘要压缩并清理热态会话，下次收信会以精简上下文全新冷启动）；否则进入 **50 分钟分段热态守候**：
-       - 运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh`；
-       - 若输出 `NEW_MESSAGES`：调 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim` 认领下一批回复并 `complete`，未触发 `warm_handoff` 则重新运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh` 重置 50 分钟倒计时；
-       - 若输出 `CONTINUE_WAIT`：说明当前 200 秒安全段到点、但 50 分钟热态窗口还没结束，**严禁提前结束本轮或交回下一班 Cron**，必须立即继续运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue` 循环续接；
+       - 运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --auto-claim "<from_user_id>"`；
+       - 若返回 JSON 且 action=work，直接按第 3 节处理 batch，无需再 claim。action=no_work 时静默结束。未触发 warm_handoff 则重复上一步；
+       - 若输出 `CONTINUE_WAIT`：说明当前 200 秒安全段到点、但 50 分钟热态窗口还没结束，**严禁提前结束本轮或交回下一班 Cron**，必须立即继续运行 `bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --auto-claim "<from_user_id>" --continue` 循环续接；
        - 若输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP`：安静结束本轮，不要向主聊天发汇报。
   - 若包含 `token_expired`：在主聊天提醒主人微信登录态已过期，按第 1 步跑 `xiaodou-onboard.sh start --force` 发新二维码给主人重扫。
   - 若包含 `pending_corrupt` 或 `send_ledger_corrupt`：在主聊天如实向主人报告文件路径以便排查。
 
-### 2.3 必配：白天 4 条错峰接力棒 Cron（每 15 分钟无缝交棒，queue 0.5 秒唤醒）
+### 2.3 必配：白天 4 条错峰接力棒 Cron（每 15 分钟交棒，守候期间每 0.5 秒检查队列）
 
 > **重要警告**：绝对不能只配 1 条 Monitor 就结束！如果跳过本节接力棒 Cron，不仅平时发微信要干等最多 1 小时才回复，而且云电脑容器长时间无定时任务唤醒还会回收常驻 `daemon.py` 进程，导致直接收不到消息。
 
-利用「**每条 Cron 自身间隔严格等于 1 小时（完全合规） + `xiaodou-check.sh` 240 秒分段接力守候（`continue_check` → `--continue`，单班最长兜底 25 分钟抗 10 分钟平台抖动） + 下一班到点 0.5 秒内平滑接棒**」的接力棒机制，只需 **4 条 Cron** 即可无缝覆盖白天 `07:00–01:00`（queue 里只要落盘新消息，**0.5 秒内直接唤醒小豆本体**，不再干等下一班 Cron；凌晨 `01:00–07:00` 靠第 2.2 节的 1 小时 Monitor 保底）：
+白天每 15 分钟调度一次，单班分段守候最多 25 分钟。收到 `continue_check` 必须用 `--continue` 续接。热聊期间接力进程保留待命，待原会话结束或心跳失效再认领。0.5 秒是脚本运行期间的检查间隔，平台调度、工具续接或中断仍可能造成空档。凌晨 01:00–07:00 靠 Monitor 保底。
 
 - **先试建第 1 条确认回执里的 `timezone`**：
   - `Asia/Shanghai` → 小时段写 **`0,7-23`**；
@@ -133,10 +133,10 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
    - action == "continue_check" → 严禁提前结束本轮或交回下一班，必须立刻继续运行 bash <REPO>/examples/xiaodou/xiaodou-check.sh --continue 续接守候，直到拿到消息、触发和平交棒或达到上限；
    - action == "no_work"（含 handed_off / relay_cap / warm_worker_active / cron_waiter_active）→ 立刻静默结束本轮，不要向主聊天发任何汇报；
    - action == "alert" → 一句话向主聊天汇报告警；
-   - action == "work" → 按 AGENTS.md 第 3 节完成回复、recheck、send 与 complete。
-2. 若 complete 返回 warm_handoff == true，立刻静默结束本轮；否则运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh 并严格按输出循环：
-   - NEW_MESSAGES → python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim 后回复并 complete，未触发 warm_handoff 则重跑 xiaodou-warm-wait.sh；
-   - CONTINUE_WAIT → 严禁提前结束或交回下一班 Cron，必须立刻继续运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --continue 续接热聊；
+   - action == "work" → 按 AGENTS.md 第 3 节处理，普通单气泡文本优先调用 reply（已包含 recheck、send 与 complete）。
+2. 若 complete 返回 warm_handoff == true，立刻静默结束本轮；否则运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --auto-claim "<from_user_id>" 并严格按输出循环：
+   - JSON action=work → 直接按第 3 节处理 batch，不再 claim，未触发 warm_handoff 则重复第 2 步。action=no_work 时静默结束；
+   - CONTINUE_WAIT → 严禁提前结束或交回下一班 Cron，必须立刻继续运行 bash <REPO>/examples/xiaodou/xiaodou-warm-wait.sh --auto-claim "<from_user_id>" --continue 续接热聊；
    - IDLE_TIMEOUT / TOTAL_CAP → 立刻静默结束本轮，不要向主聊天发汇报。
 ```
 
@@ -171,7 +171,7 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
 bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 ```
 
-必须同时确认：`xiaodou-receiver.sh status` 返回 `"running": true`、`ilink.py health` 输出 `verdict: OK`、且已建成 4 条接力棒 Cron；若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，在本轮主聊天里按第 3 节回复完该批消息并完成 `complete` 后，**直接向主人汇报上线完成（不要在当前主聊天交互轮里阻塞执行接力棒或 50 分钟 `xiaodou-warm-wait.sh`，后续守候由已建好的 4 条接力棒 Cron 自动接管）**：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + 4 条接力棒 Cron（`0/15/30/45` 分无缝交棒，queue 0.5 秒唤醒）+ 50 分钟热态连聊，现在可以直接在微信里给我发条消息试试～”
+必须同时确认：`xiaodou-receiver.sh status` 返回 `"running": true`、`ilink.py health` 输出 `verdict: OK`、且已建成 4 条接力棒 Cron；若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，在本轮主聊天里按第 3 节回复完该批消息并完成 `complete` 后，**直接向主人汇报上线完成（不要在当前主聊天交互轮里阻塞执行接力棒或 50 分钟 `xiaodou-warm-wait.sh`，后续守候由已建好的 4 条接力棒 Cron 自动接管）**：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + 4 条接力棒 Cron（`0/15/30/45` 分交棒，守候期间每 0.5 秒检查队列）+ 50 分钟热态连聊，现在可以直接在微信里给我发条消息试试～”
 
 ---
 
@@ -190,7 +190,7 @@ bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 - **防误召回 & 漏检回退铁律（必须遵守）**：
   - 绝不盲信 `relevant_memories`：看到明显不相关的条目直接忽略；若返回 `[]` 代表未通过相关性门槛，说明无需引用记忆（不要硬扯）。
   - 如果主人明确问及过往偏好、历史决定或之前的约定，但 `relevant_memories` 为空或换了说法没查到（例如口语同义表达或词库差异），**立刻回退**：运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory list --limit 80`（活跃长期记忆严格封顶 80 条，一次列出几乎零成本），或换同义关键词再运行 `memory search`，必要时仅查阅本批 context.chatlog_path 指向的当前发信人日志 核实后再答。
-- 热态循环（`NEW_MESSAGES` 之后）只需运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**；若单局热聊达到 `ILINK_WARM_MAX_TURNS=30` 轮或累计 `36000` 字符，`complete` 会返回 `warm_handoff == true`，此时遵守第 2.3 节停止继续守候以便下一轮轻装重启。
+- 热态自动认领返回 work 时直接处理。仅旧脚本返回 `NEW_MESSAGES` 后才运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**；若单局热聊达到 `ILINK_WARM_MAX_TURNS=30` 轮或累计 `36000` 字符，`complete` 会返回 `warm_handoff == true`，此时遵守第 2.3 节停止继续守候以便下一轮轻装重启。
 - **长耗时续租**：如果查资料、调连接器或读大文件超过 60 秒，运行一次 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py touch` 续租（防 10 分钟超时回收引发重复处理）；超过 30 秒可顺手刷新 `python3 <REPO>/ilink.py typing <from_user_id> start`。
 
 ### 3.2 真正看懂主人发的内容（图片 / 文件 / 引用）
@@ -212,6 +212,22 @@ bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 
 - **支持渲染**：多级标题、粗体、斜体（英文明显）、行内代码、代码块（带语言标签/复制按钮/高亮）、列表、链接、表格、删除线、引用、分割线。
 - **禁止使用**：任务列表（会退化成字面 `[ ]` / `[x]`）、Markdown 图片语法 `![](...)`（只剩 alt 文字，发图请改用 `ilink.py send-image`）、`$...$` 数学公式（定界符被剥掉原样显示）。
+
+### 普通单气泡文本快速回复（优先使用）
+
+按 3.1–3.4 思考后，用实际 batch 的发信人、首条消息 ID（字符串）、消息数（整数）及实际正文替换下列示例。events 遵循 3.7。
+
+```bash
+source <REPO>/examples/xiaodou/env.sh
+python3 <REPO>/examples/xiaodou/xiaodou_queue.py reply <<'EOF'
+{"from_user_id":"<uid>","first_message_id":"<mid>","count":1,"text":"实际回复","user_text":"来信摘要","events":[]}
+EOF
+```
+
+- `sent` 已完成复查、幂等发送及落盘，直接按返回的 warm_handoff 决定是否继续守候。不要再 send 或 complete。
+- `revise` 表示未发送，使用返回的最新 batch 和 count 重新组织回复。连续 3 次出现 revise 后按 3.6–3.7 处理最新批次。
+- `busy` 或 `stale_batch` 时停止本次发送。失败或结果不明时保留现场，报告异常，禁止手动重发。
+- 多气泡、媒体与旧版脚本继续使用下方 3.5–3.7 分步流程。
 
 ### 3.5 发送前复查连发合并（最多 3 轮）
 

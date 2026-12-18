@@ -53,6 +53,78 @@ class RelayTests(unittest.TestCase):
         # relay=True is disabled and never hijacks a cold check.
         self.assertIsNone(warm.renew(self.s, "A", relay=True, now=now + 2000))
 
+    def test_relay_stays_across_warm_expiry(self):
+        warm.renew(self.s)
+        self.add("A")
+        cmd = [sys.executable, str(XD / "xiaodou_queue.py"), "check", "--auto-claim",
+               "--wait", "1", "--total-secs", "10"]
+        first = json.loads(subprocess.check_output(cmd))
+        self.assertEqual(first["action"], "continue_check")
+        self.assertFalse(Path(self.s, q.PROCESSING_NAME).exists())
+        self.marker.unlink()
+        second = json.loads(subprocess.check_output(cmd + ["--continue"]))
+        self.assertEqual(second["action"], "work")
+        self.assertEqual(second["batch"]["from_user_id"], "A")
+
+    def test_warm_auto_claim_only_same_sender(self):
+        self.add("B")
+        cmd = [sys.executable, str(XD / "xiaodou_warm.py"), "--auto-claim"]
+        self.assertEqual(json.loads(subprocess.check_output(cmd + ["A"]))["action"], "no_work")
+        self.assertFalse(self.marker.exists())
+        result = json.loads(subprocess.check_output(cmd + ["B"]))
+        self.assertEqual(result["action"], "work")
+        self.assertEqual(result["batch"]["first_message_id"], "1")
+
+    def test_reply_revises_then_sends_once_with_latest_token(self):
+        self.add("A")
+        q.claim_pending(self.s, self.d)
+        draft = dict(from_user_id="A", first_message_id="1", count=1,
+                     text="answer", user_text="question")
+        self.add("A", "2")
+        with patch.object(q, "cmd_send", return_value=0) as send:
+            self.assertEqual(q.cmd_reply(self.s, self.d, draft), 0)
+            send.assert_not_called()
+            self.assertNotEqual(q.cmd_reply(self.s, self.d, draft), 0)
+            send.assert_not_called()
+            draft.update(count=2, text="revised")
+            self.assertEqual(q.cmd_reply(self.s, self.d, draft), 0)
+            self.assertNotEqual(q.cmd_reply(self.s, self.d, draft), 0)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0].ctx, "A2")
+            self.assertEqual(send.call_args.args[0].text, "revised")
+        self.assertFalse(Path(self.s, q.PROCESSING_NAME).exists())
+        self.assertIn("revised", Path(self.d, q.CHATLOG_NAME).read_text())
+
+    def test_cli_reply_single_json_and_latency(self):
+        self.add("A")
+        q.claim_pending(self.s, self.d)
+        client = self.root / "fake.py"
+        client.write_text("import sys, pathlib\n"
+                          "if sys.argv[1]=='send':\n"
+                          "    assert sys.argv[2:5]==['A','A1','-']\n"
+                          "    pathlib.Path(__file__).with_suffix('.txt').write_text(sys.stdin.read())\n"
+                          "print('OK')\n")
+        result = subprocess.run([sys.executable, str(XD / "xiaodou_queue.py"), "reply"],
+            input=json.dumps(dict(from_user_id="A", first_message_id="1", count=1,
+                                  text="hello", user_text="question")),
+            env=dict(os.environ, ILINK_CLIENT=str(client)), text=True, capture_output=True,
+            check=True, timeout=10)
+        self.assertEqual(json.loads(result.stdout)["action"], "sent")
+        self.assertEqual(client.with_suffix(".txt").read_text(), "hello")
+        self.assertEqual(latency.report(self.s, mode="warm")["samples"], 1)
+
+    def test_reply_keeps_failed_batch_and_rejects_wrong_sender(self):
+        self.add("A")
+        q.claim_pending(self.s, self.d)
+        draft = dict(from_user_id="B", first_message_id="1", count=1, text="answer")
+        with patch.object(q, "cmd_send", return_value=3) as send:
+            self.assertNotEqual(q.cmd_reply(self.s, self.d, draft), 0)
+            send.assert_not_called()
+            draft.update(from_user_id="A")
+            self.assertEqual(q.cmd_reply(self.s, self.d, draft), 3)
+        self.assertTrue(Path(self.s, q.PROCESSING_NAME).exists())
+        self.assertFalse(Path(self.d, q.CHATLOG_NAME).exists())
+
     def test_fifty_minute_clock_and_hard_call_limit(self):
         clock = [100000]
         def advance(n):

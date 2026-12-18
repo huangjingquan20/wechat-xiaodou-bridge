@@ -85,7 +85,7 @@
 - **内置 Mem0 风格自动上下文压缩（零依赖开箱即用）**：借鉴 [mem0ai/mem0](https://github.com/mem0ai/mem0) 理念内置 `xiaodou_memory.py`（并支持 `XIAODOU_MEMORY_ENGINE=mem0` 可选对接官方 `mem0ai` SDK）：
   - **动态上下文和语义检索**。冷启动按来信选择历史上下文预算，独立问候、日常聊天、回忆、复杂任务默认分别最多带入 300、1000、2000、3200 字。内置中文概念向量结合 BM25、实体匹配、时间衰减检索，不需要下载模型或申请新密钥。
   - **回复耗时分析**。自动记录最近 500 次文本首条回复的分段耗时。可分别查看冷启动、热聊、独立模型模式的统计，详见[配置和诊断说明](examples/xiaodou/README.md#回复耗时分析)。
-  - **全自动 4 节点触发压缩**：回复收尾自动做 `ADD`/`UPDATE`/`DELETE`/`NOOP` 记忆整合与密钥过滤，并在满 `8` 轮 / `4000` 字 / `80` 条记忆或热聊达 `30` 轮 / `36000` 字（`warm_handoff`）时自动触发滚动摘要与热聊换轮释放上下文，`--llm` 模式同步受控于 `LLM_RECENT_MSGS=6`。
+  - **白天记事实、凌晨 04:00 深度整理**：回复收尾自动做 `ADD`/`UPDATE`/`DELETE`/`NOOP` 实时记忆写入与密钥过滤；白天取消按轮频繁打断，仅在未压缩历史或热聊累计满 `30000` 字或活跃记忆满 `80` 条时紧急触发兜底压缩（`warm_handoff` 不限轮数），每天 `04:00` Cron 由小豆大模型静默复盘当天对话并写入高质量摘要（每月 1 日顺手归档），`--llm` 模式同步受控于 `LLM_RECENT_MSGS=6`。
 - **多模式自由切换**：默认由小豆本体回复，也支持在 `.env.xiaodou` 中设 `XIAODOU_RECEIVER_MODE=llm` 一键切换任意 OpenAI 兼容 API（3–8 秒即时回复且对话照样写进 `chatlog.md`），同时保留 `daemon.py --echo` 与原 `examples/muse-hook/`。
 
 ---
@@ -96,7 +96,7 @@
 | --- | --- | --- | --- |
 | **全天保活 + 唤醒 Monitor（必配）** | `poll_interval_secs=3600`（每 1 小时），`script_timeout_secs=60` | `bash <REPO>/examples/xiaodou/xiaodou-monitor.sh`（严格只读） | 0 消耗巡检；有未读消息、收信掉线或 Token 过期立即唤醒 |
 | **白天接力棒 Cron（默认必配 4 条）** | `0/15/30/45 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-16,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh`（分段 `continue_check` + 平滑交棒）与 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，文件通知唤醒 + 抗 10 分钟 jitter + 50 分钟热态连聊 |
-| **月度运维 Cron（可选）** | `0 4 1 * *`（每月 1 日 04:00） | `rotate-chatlog` + `prune-media` | 归档往月聊天记录并清理过期媒体 |
+| **凌晨深度整理 + 月度归档 Cron（必配）** | `0 4 * * *`（`Asia/Shanghai` 每天 04:00；`UTC` 写 `0 20 * * *`） | `memory review-pending` + 大模型复盘 + `compact --force --summary-stdin`（每月 1 日顺手归档清理） | 每天一次静默梳理长期记忆与滚动摘要，白天对话不频繁压缩 |
 
 ---
 

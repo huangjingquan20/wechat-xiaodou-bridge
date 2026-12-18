@@ -1821,7 +1821,15 @@ def main(argv=None):
 
     p_mc = mem_sub.add_parser("compact", help="Compact chatlog and refresh rolling summary")
     p_mc.add_argument("--force", action="store_true")
+    p_mc.add_argument("--summary", default=None, help="Optional curated rolling summary text")
+    p_mc.add_argument("--summary-stdin", action="store_true",
+                      help="Read curated rolling summary from stdin")
     p_mc.add_argument("--user", default="owner")
+
+    p_mr = mem_sub.add_parser("review-pending",
+                              help="Fetch unreviewed chatlog turns for daily 04:00 review")
+    p_mr.add_argument("--max-chars", type=int, default=24000)
+    p_mr.add_argument("--user", default="owner")
 
     p_mst = mem_sub.add_parser("stats", help="Show memory & compression statistics")
     p_mst.add_argument("--user", default="owner")
@@ -1973,9 +1981,19 @@ def main(argv=None):
             print(json.dumps({"ok": True, "count": len(rows), "memories": rows},
                              ensure_ascii=False))
             return 0
+        if args.mem_cmd == "review-pending":
+            res = xm.get_pending_review(
+                state_dir, ddir, user_id=args.user, max_chars=args.max_chars
+            )
+            print(json.dumps({"ok": True, **res}, ensure_ascii=False))
+            return 0
         if args.mem_cmd == "compact":
+            custom_summary = args.summary
+            if args.summary_stdin:
+                custom_summary = sys.stdin.read()
             res = xm.compact_context(
-                state_dir, ddir, user_id=args.user, force=args.force
+                state_dir, ddir, user_id=args.user, force=args.force,
+                custom_summary=custom_summary, mark_reviewed=True,
             )
             print(json.dumps({"ok": True, **res}, ensure_ascii=False))
             return 0

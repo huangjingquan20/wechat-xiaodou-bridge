@@ -55,7 +55,7 @@ bash /home/user/wechat-xiaodou-bridge/examples/xiaodou/xiaodou-onboard.sh status
 ```
 
 解析返回的 JSON 中的 `state`：
-- `"DONE"`：`session.json` 和 `owner.json` 均已落盘（引导器已自动清理旧过期告警并拉起常驻收信引擎），**立刻进入第 2 步确认收信运行状态并配齐 Monitor + 4 条接力棒 Cron 后完成上线！**
+- `"DONE"`：`session.json` 和 `owner.json` 均已落盘（引导器已自动清理旧过期告警并拉起常驻收信引擎），**立刻进入第 2 步确认收信运行状态并配齐 Monitor + 4 条接力棒 Cron + 1 条凌晨 04:00 记忆整理 Cron 后完成上线！**
 - `"BIND_WAITING"`：微信扫码已确认，但机器人还没收到主人的第一条绑定消息。温柔提醒主人：“微信扫码已经登录成功啦！请再给刚才绑定的微信机器人发任意一条消息（比如‘你好’），收到欢迎消息和迎新图片就绑定完成了，发完叫我一声～”
 - `"WAITING_SCAN"`：还没检测到扫码确认。提醒主人扫码点确认并顺手发一条微信消息；若二维码已超时，重跑 `xiaodou-onboard.sh start --force` 发新图。
 - `"LOGIN_FAILED"` / `"LOGIN_INTERRUPTED"` / `"BIND_TIMEOUT"` / `"BIND_FAILED"`：根据 `detail` 简短说明原因，并重跑 `bash /home/user/wechat-xiaodou-bridge/examples/xiaodou/xiaodou-onboard.sh start` 重新发出二维码或重开绑定窗口。
@@ -154,16 +154,28 @@ LLM_MERGE_WINDOW=3
 
 然后执行 `bash <REPO>/examples/xiaodou/xiaodou-receiver.sh restart`。该模式下 `daemon.py --llm` 会常驻直接秒回，同时自动把每一轮对话同步写入 `$ILINK_DATA_DIR/chatlog.md` 并持续刷新 `ilink-receiver-heartbeat`，仍由第 2.2 节的 1 小时 Monitor 保活兜底。
 
-### 2.5 可选低频运维 Cron
+### 2.5 必配：每天凌晨 04:00 深度记忆整理 Cron（每月 1 日顺手归档，全程静默）
 
-每月 1 日凌晨 04:00（`0 4 1 * *`）：
-```bash
-source <REPO>/examples/xiaodou/env.sh && python3 <REPO>/ilink.py rotate-chatlog && python3 <REPO>/ilink.py prune-media && python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory compact --force
+创建 1 条每天凌晨 `04:00` 触发的 Cron（`Asia/Shanghai` 回执写 **`0 4 * * *`**；若回执为 `UTC` 则写 **`0 20 * * *`**），把繁琐的总结压缩集中到每天凌晨由小豆本体大模型语义复盘一次（白天零中断），并在每月 1 日顺手合并日志与媒体归档：
+
+```text
+每日凌晨 04:00 深度记忆整理与月度归档（<REPO>，全程静默，不要向主聊天或微信发送任何消息）：
+1. 运行 source <REPO>/examples/xiaodou/env.sh && python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory review-pending。
+2. 若 has_new == true：
+   - 通读返回的 new_chatlog 与 active_memories（以及现有 rolling_summary）；
+   - 如发现主人有值得长期记住的新偏好/约定/人设变化，或需要修正/作废的过时旧记忆，调用 python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory add "<内容>" --category <preference|decision|pending|fact>（修改或删除旧项时务必带 --op UPDATE|DELETE --target-id <id>）；
+   - 调用以下命写入今日精炼后的滚动摘要并推进复盘游标（绝对禁止写入密钥/Token/一次性闲聊，使用真实换行或单段简洁概括）：
+     python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory compact --force --summary-stdin <<'EOF'
+     精炼后的近期背景摘要
+     EOF
+3. 若当前本地日期为每月 1 日（[ "$(date +%d)" = "01" ]），顺手执行：
+   python3 <REPO>/ilink.py rotate-chatlog && python3 <REPO>/ilink.py prune-media
+4. 全程静默，立刻结束本轮。
 ```
 
 ### 2.6 上线自检并立即清理已入队消息
 
-部署完第 2.1–2.3 步后，立刻核对定时任务数量（必须 **1 条 Active Monitor + 4 条 Active 接力棒 Cron**；若 Cron 条数 `< 4`，必须先补齐第 2.3 步再宣称上线），再执行健康检查并跑一次快检清理已入队消息：
+部署完第 2.1–2.5 步后，立刻核对定时任务数量（必须 **1 条 Active Monitor + 4 条 Active 接力棒 Cron + 1 条凌晨 04:00 记忆整理 Cron**；若缺任意一项必须先补齐再宣称上线），再执行健康检查并跑一次快检清理已入队消息：
 
 ```bash
 source <REPO>/examples/xiaodou/env.sh && python3 ilink.py health
@@ -171,7 +183,7 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
 bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 ```
 
-必须同时确认：`xiaodou-receiver.sh status` 返回 `"running": true`、`ilink.py health` 输出 `verdict: OK`、且已建成 4 条接力棒 Cron；若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，在本轮主聊天里按第 3 节回复完该批消息并完成 `complete` 后，**直接向主人汇报上线完成（不要在当前主聊天交互轮里阻塞执行接力棒或 50 分钟 `xiaodou-warm-wait.sh`，后续守候由已建好的 4 条接力棒 Cron 自动接管）**：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + 4 条接力棒 Cron（`0/15/30/45` 分交棒，守候期间每 0.5 秒检查队列）+ 50 分钟热态连聊，现在可以直接在微信里给我发条消息试试～”
+必须同时确认：`xiaodou-receiver.sh status` 返回 `"running": true`、`ilink.py health` 输出 `verdict: OK`、且已建成 4 条接力棒 Cron + 1 条 04:00 整理 Cron；若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，在本轮主聊天里按第 3 节回复完该批消息并完成 `complete` 后，**直接向主人汇报上线完成（不要在当前主聊天交互轮里阻塞执行接力棒或 50 分钟 `xiaodou-warm-wait.sh`，后续守候由已建好的 4 条接力棒 Cron 自动接管）**：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + 4 条接力棒 Cron（`0/15/30/45` 分交棒，守候期间每 0.5 秒检查队列）+ 每天 04:00 记忆整理 Cron + 50 分钟热态连聊，现在可以直接在微信里给我发条消息试试～”
 
 ---
 
@@ -190,7 +202,7 @@ bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 - **防误召回 & 漏检回退铁律（必须遵守）**：
   - 绝不盲信 `relevant_memories`：看到明显不相关的条目直接忽略；若返回 `[]` 代表未通过相关性门槛，说明无需引用记忆（不要硬扯）。
   - 如果主人明确问及过往偏好、历史决定或之前的约定，但 `relevant_memories` 为空或换了说法没查到（例如口语同义表达或词库差异），**立刻回退**：运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py memory list --limit 80`（活跃长期记忆严格封顶 80 条，一次列出几乎零成本），或换同义关键词再运行 `memory search`，必要时仅查阅本批 context.chatlog_path 指向的当前发信人日志 核实后再答。
-- 热态自动认领返回 work 时直接处理。仅旧脚本返回 `NEW_MESSAGES` 后才运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**；若单局热聊达到 `ILINK_WARM_MAX_TURNS=30` 轮或累计 `36000` 字符，`complete` 会返回 `warm_handoff == true`，此时遵守第 2.3 节停止继续守候以便下一轮轻装重启。
+- 热态自动认领返回 work 时直接处理。仅旧脚本返回 `NEW_MESSAGES` 后才运行 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py claim`，**不要重复读记忆和上下文文件**；热聊不限轮数（`ILINK_WARM_MAX_TURNS=0`），仅当单局累计达到 `30000` 字符时 `complete` 会返回 `warm_handoff == true`，此时遵守第 2.3 节停止继续守候以便下一轮轻装重启。
 - **长耗时续租**：如果查资料、调连接器或读大文件超过 60 秒，运行一次 `python3 <REPO>/examples/xiaodou/xiaodou_queue.py touch` 续租（防 10 分钟超时回收引发重复处理）；超过 30 秒可顺手刷新 `python3 <REPO>/ilink.py typing <from_user_id> start`。
 
 ### 3.2 真正看懂主人发的内容（图片 / 文件 / 引用）
@@ -276,7 +288,7 @@ EOF
 ```
 
 - 聊天记录追加至 `$ILINK_DATA_DIR/chatlog.md`；原始事件追加至 `$ILINK_HOOK_STATE_DIR/memory-events.jsonl`（保留最新 200 行）；结构化长期记忆与审计历史落盘于 `$ILINK_HOOK_STATE_DIR/memory-store.json`，滚动摘要落盘于 `$ILINK_HOOK_STATE_DIR/memory-summary.json`。
-- **自动压缩触发**：每满 `8` 轮未压缩对话、未压缩历史超过 `4000` 字符、活跃记忆触及 `80` 条或热聊触发 `warm_handoff` 时，`complete` 会自动完成摘要提炼、近似记忆去重归并与过期低分裁剪。
+- **自动压缩与 04:00 定时整理**：白天不按轮数频繁打断压缩（`ILINK_COMPACT_EVERY_TURNS=0`），仅在未压缩历史达到 `30000` 字符、活跃记忆触及 `80` 条或单局热聊达到 `30000` 字符触发 `warm_handoff` 时紧急整理；常规深度语义整理统一由每天凌晨 `04:00` Cron 静默完成。
 - 若返回的 JSON 中包含 `"warm_handoff": true`，表示达到上下文阈值或需要切换发信人——**立即停止调用 `xiaodou-warm-wait.sh` 并结束本轮**。
 - 主聊天可随时读取 `chatlog.md` / `memory-store.json` / `memory-summary.json`，或用 `xiaodou_queue.py memory search "<关键词>"` 检索历史，也可把近期主聊天决定写入 `$ILINK_HOOK_STATE_DIR/shared-context.md`（首部带 `version: N` 和 `updated_at: 2026-...+08:00`）同步给微信冷启动。
 

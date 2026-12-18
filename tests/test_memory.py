@@ -626,16 +626,77 @@ class QueueAndWarmHandoffIntegrationTest(unittest.TestCase):
         self.assertTrue(json.loads(r4.stdout)["deleted"])
 
     def test_warm_max_defaults(self):
-        orig_turns = os.environ.pop("ILINK_WARM_MAX_TURNS", None)
-        orig_chars = os.environ.pop("ILINK_WARM_MAX_CHARS", None)
+        keys = (
+            "ILINK_WARM_MAX_TURNS",
+            "ILINK_WARM_MAX_CHARS",
+            "ILINK_COMPACT_EVERY_TURNS",
+            "ILINK_COMPACT_CHATLOG_CHARS",
+        )
+        saved = {k: os.environ.pop(k, None) for k in keys}
         try:
-            self.assertEqual(xm.get_warm_max_turns(), 30)
-            self.assertEqual(xm.get_warm_max_chars(), 36000)
+            self.assertEqual(xm.get_warm_max_turns(), 0)
+            self.assertEqual(xm.get_warm_max_chars(), 30000)
+            self.assertEqual(xm.get_compact_every_turns(), 0)
+            self.assertEqual(xm.get_compact_chatlog_chars(), 30000)
         finally:
-            if orig_turns is not None:
-                os.environ["ILINK_WARM_MAX_TURNS"] = orig_turns
-            if orig_chars is not None:
-                os.environ["ILINK_WARM_MAX_CHARS"] = orig_chars
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_daily_review_pending_and_custom_summary_compact(self):
+        # Empty chatlog returns has_new=False immediately.
+        r0 = self._run_q("memory", "review-pending")
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertFalse(json.loads(r0.stdout)["has_new"])
+
+        # 12 short turns do NOT trigger daytime auto-compaction by turn count.
+        chatlog = os.path.join(self.data, xm.CHATLOG_NAME)
+        with open(chatlog, "w", encoding="utf-8") as f:
+            for i in range(12):
+                f.write(f"[2026-12-18 10:{i:02d}:00] 用户：第{i}轮问题\n")
+                f.write(f"[2026-12-18 10:{i:02d}:05] 我：第{i}轮简答\n")
+        for i in range(12):
+            res = xm.record_turn(self.state, self.data, f"我住在杭州第{i}街", "收到")
+            self.assertFalse(res["compacted"])
+
+        # 40 short warm turns do NOT trigger warm_handoff when ILINK_WARM_MAX_TURNS=0,
+        # until cumulative chars hit ILINK_WARM_MAX_CHARS (30000).
+        xm.reset_warm_session(self.state)
+        for _ in range(40):
+            w = xm.record_warm_turn(self.state, chars_added=200)
+            self.assertFalse(w["warm_handoff"])
+        w_big = xm.record_warm_turn(self.state, chars_added=25000)
+        self.assertTrue(w_big["warm_handoff"])
+
+        # 04:00 review-pending detects all unreviewed chatlog turns + memories.
+        r1 = self._run_q("memory", "review-pending")
+        rev1 = json.loads(r1.stdout)
+        self.assertTrue(rev1["has_new"])
+        self.assertEqual(rev1["unreviewed_lines"], 24)
+        self.assertGreaterEqual(len(rev1["active_memories"]), 1)
+
+        # LLM writes curated rolling summary via compact --force --summary-stdin.
+        curated = "主人当前在杭州，白天推进微信桥接稳定性优化，计划明早继续联调。"
+        r_comp = self._run_q("memory", "compact", "--force", "--summary-stdin", stdin_text=curated)
+        self.assertEqual(r_comp.returncode, 0, r_comp.stderr)
+        comp_out = json.loads(r_comp.stdout)
+        self.assertTrue(comp_out["compacted"])
+        self.assertEqual(comp_out["reviewed_lines"], 24)
+
+        # Subsequent review-pending is clean, and cold context surfaces curated summary.
+        r2 = self._run_q("memory", "review-pending")
+        self.assertFalse(json.loads(r2.stdout)["has_new"])
+        ctx = xm.build_compressed_context(self.state, self.data, query="最近怎么样")
+        self.assertEqual(ctx["rolling_summary"], curated)
+
+        # Emergency 30000-char daytime compaction triggers once older history passes recent window.
+        with open(chatlog, "a", encoding="utf-8") as f:
+            f.write("[2026-12-18 15:00:00] 用户：" + ("长" * 31000) + "\n")
+            for i in range(14):
+                f.write(f"[2026-12-18 15:{i + 1:02d}:00] 用户：后续第{i}句\n")
+        res_emg = xm.record_turn(self.state, self.data, "超长对话收尾", "好的")
+        self.assertTrue(res_emg["compacted"])
+        self.assertEqual(res_emg["compaction"]["reason"], "chatlog_chars_threshold")
 
 
 class DaemonLlmMemoryIntegrationTest(unittest.TestCase):

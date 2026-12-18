@@ -72,9 +72,9 @@
 | 触发节点 | 触发条件（默认阈值） | 自动执行动作 |
 | --- | --- | --- |
 | **1. 冷启动认领时** | `xiaodou-check.sh` / `check --auto-claim` | 根据来信内容做 **BM25（含中文二元词）+ 中文同义词簇 + 实体匹配 + 时间重要度衰减** 混合检索（含相关性硬门槛：无关问题严格返回 `[]` 绝不硬凑，如遇口语同义漏检由 `AGENTS.md` 自动回退 `memory list` 全量兜底），输出严格控制在 `3200` 字符内的压缩上下文（`relevant_memories` + `rolling_summary` + 最近 `6` 轮裁剪流水） |
-| **2. 回复收尾与阈值压缩** | 每次 `complete` 后；且满足 **未压缩满 `8` 轮 / 未压缩流水 ≥ `4000` 字 / 活跃记忆 ≥ `80` 条** 任一条件 | 过滤密码/Token，归一化+包含去重，按互斥槽位跨分类覆盖旧偏好并对临时待办标记 `expires_at` 自动归档过期项，同时生成滚动摘要、合并近义重复、裁剪低分记忆 |
-| **3. 热态长聊自动换轮** | 单轮热态会话累计达 **`30` 轮** 或 **`36000` 字符** | 强制完成一次摘要压缩并清除 `ilink-warm.json`，返回 `warm_handoff=true` 通知小豆结束本轮长会话，下一条微信以紧凑记忆全新冷启动（若尚有未处理 `pending` 会智能延后到清完队列再换轮） |
-| **4. `--llm` 秒回模式 & 月度运维** | 每轮 `daemon.py --llm` 调用；或每月 1 日维护 Cron | 只注入当前发信人的命中记忆和近期历史，跳过跨用户共享的摘要。近期历史默认保留最后 `6` 条，每条最多 `600` 字。维护 Cron 额外执行 `memory compact --force` |
+| **2. 实时写入 & 30000 字紧急兜底** | 每次 `complete` 实时更新事实；未压缩流水达 **`30000` 字** 或活跃记忆 ≥ `80` 条才紧急压缩（`ILINK_COMPACT_EVERY_TURNS=0` 白天不按轮打断） | 过滤密码/Token，归一化+包含去重，按互斥槽位覆盖旧偏好，仅在超大长聊时提前压缩防拖慢 |
+| **3. 热态长聊自动换轮** | 单轮热态会话**不限轮数**（`ILINK_WARM_MAX_TURNS=0`），累计达 **`30000` 字符** | 强制完成一次摘要压缩并清除 `ilink-warm.json`，返回 `warm_handoff=true` 通知小豆结束本轮长会话，下一条微信以紧凑记忆全新冷启动（若尚有未处理 `pending` 会智能延后到清完队列再换轮） |
+| **4. 每天 04:00 深度整理 & `--llm`** | 每天凌晨 `04:00` 静默 Cron（每月 1 日顺手归档）；`--llm` 每轮保留最后 `6` 条 | `04:00` 由小豆大模型调用 `memory review-pending` 通读当天新对话、精修记忆并用 `compact --force --summary-stdin` 写入高质量摘要，全程静默不打扰 |
 
 冷启动只从日志末尾读取所需行数。“你好”“在吗”等独立问候只带最近两行，“好的”等承接上文的回复和无文字消息保留常规窗口。空查询和纯寒暄最多附带两条置顶档案。多条连发时优先检索最新正文，再考虑引用和文件名。检索词的裁剪不影响原始消息。
 
@@ -100,7 +100,8 @@ python3 examples/xiaodou/xiaodou_queue.py memory search "<关键词>"
 python3 examples/xiaodou/xiaodou_queue.py memory list
 python3 examples/xiaodou/xiaodou_queue.py memory add "主人每周五下午4点要开周会" --category decision
 python3 examples/xiaodou/xiaodou_queue.py memory delete <mem-id>
-python3 examples/xiaodou/xiaodou_queue.py memory compact --force
+python3 examples/xiaodou/xiaodou_queue.py memory review-pending
+python3 examples/xiaodou/xiaodou_queue.py memory compact --force --summary "手动摘要"
 ```
 
 ## 回复耗时分析
@@ -181,11 +182,11 @@ ILINK_CTX_CHAR_BUDGET=3200           # 冷启动压缩上下文字符预算
 ILINK_RECENT_TURNS=6                 # 保留最近完整对话轮数（12 行）
 ILINK_CHATLOG_LINE_MAX_CHARS=240     # 单行聊天记录最大裁剪字符
 ILINK_MEMORY_TOP_K=8                 # 每次检索最多注入长期记忆条数
-ILINK_COMPACT_EVERY_TURNS=8          # 每隔多少轮自动触发滚动摘要压缩
-ILINK_COMPACT_CHATLOG_CHARS=4000     # 未压缩 chatlog 达多少字符立即触发压缩
+ILINK_COMPACT_EVERY_TURNS=0          # 0 表示白天不按轮数频繁压缩（交由 04:00 深度整理）
+ILINK_COMPACT_CHATLOG_CHARS=30000    # 未压缩 chatlog 达多少字符触发白天紧急兜底压缩
 ILINK_MEMORY_MAX_ACTIVE=80           # 活跃长期记忆上限（超出自动去重与淘汰低分项）
-ILINK_WARM_MAX_TURNS=30              # 单次热态连聊最多承接多少轮后自动换轮释放上下文
-ILINK_WARM_MAX_CHARS=36000           # 单次热态连聊累计字数上限
+ILINK_WARM_MAX_TURNS=0               # 0 表示单次热态连聊不限轮数（仅按字符兜底）
+ILINK_WARM_MAX_CHARS=30000           # 单次热态连聊累计字数上限（达标后触发 warm_handoff）
 LLM_RECENT_MSGS=6                    # --llm 模式每次随请求发送的最近消息条数
 LLM_MSG_MAX_CHARS=600                # --llm 模式单条历史消息最大字符数
 ILINK_SCHEDULE_GRACE_SECS=3600       # 本地定时提醒过期宽限期（秒）；超期的一次性提醒跳过不误发，每日任务顺延明天

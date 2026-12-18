@@ -229,11 +229,11 @@ def get_memory_top_k():
 
 
 def get_compact_every_turns():
-    return _env_int("ILINK_COMPACT_EVERY_TURNS", 8, minimum=2)
+    return _env_int("ILINK_COMPACT_EVERY_TURNS", 0, minimum=0)
 
 
 def get_compact_chatlog_chars():
-    return _env_int("ILINK_COMPACT_CHATLOG_CHARS", 4000, minimum=200)
+    return _env_int("ILINK_COMPACT_CHATLOG_CHARS", 30000, minimum=200)
 
 
 def get_memory_max_active():
@@ -241,11 +241,11 @@ def get_memory_max_active():
 
 
 def get_warm_max_turns():
-    return _env_int("ILINK_WARM_MAX_TURNS", 30, minimum=2)
+    return _env_int("ILINK_WARM_MAX_TURNS", 0, minimum=0)
 
 
 def get_warm_max_chars():
-    return _env_int("ILINK_WARM_MAX_CHARS", 36000, minimum=500)
+    return _env_int("ILINK_WARM_MAX_CHARS", 30000, minimum=500)
 
 
 def get_memory_history_max():
@@ -540,8 +540,10 @@ def _default_summary():
         "summary": "",
         "recent_topics": [],
         "compacted_chatlog_lines": 0,
+        "reviewed_chatlog_lines": 0,
         "turns_since_compact": 0,
         "total_compactions": 0,
+        "review_summary": "",
         "updated_at": 0,
     }
 
@@ -1201,6 +1203,9 @@ def _strip_chatlog_prefix(line):
 def _prompt_summary(summary_state):
     # The on-disk summary includes snapshots of facts. Only live search
     # knows which of those have since been corrected, deleted or expired.
+    review_summary = str(summary_state.get("review_summary") or "").strip()
+    if review_summary:
+        return review_summary
     if not summary_state.get("total_compactions"):
         return str(summary_state.get("summary") or "")
     topics = [t for t in summary_state.get("recent_topics", [])
@@ -1208,7 +1213,8 @@ def _prompt_summary(summary_state):
     return "；".join(topics[-4:])
 
 
-def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, now=None):
+def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, now=None,
+                    custom_summary=None, mark_reviewed=False):
     cur_now = int(time.time()) if now is None else int(now)
     chatlog_path = os.path.join(ddir, CHATLOG_NAME)
     chatlog_lines = []
@@ -1250,10 +1256,11 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
     ]
     turns_since = int(summary_state.get("turns_since_compact") or 0)
 
+    turn_limit = get_compact_every_turns()
     reason = None
     if force:
         reason = "forced"
-    elif turns_since >= get_compact_every_turns():
+    elif turn_limit > 0 and turns_since >= turn_limit:
         reason = "turn_threshold"
     elif uncompacted_chars >= get_compact_chatlog_chars():
         reason = "chatlog_chars_threshold"
@@ -1345,16 +1352,29 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
                 seen_parts.add(t.lower())
                 parts.append(t)
 
-    summary_text = ""
-    for p in parts:
-        candidate = f"{summary_text}；{p}" if summary_text else p
-        if len(candidate) > 800:
-            break
-        summary_text = candidate
+    clean_custom = None
+    if isinstance(custom_summary, str) and custom_summary.strip():
+        cand = " ".join(custom_summary.splitlines()).strip()
+        if cand and not contains_secret(cand):
+            clean_custom = cand[:1200]
+
+    if clean_custom:
+        summary_text = clean_custom
+        summary_state["review_summary"] = clean_custom
+        topics = []
+    else:
+        summary_text = ""
+        for p in parts:
+            candidate = f"{summary_text}；{p}" if summary_text else p
+            if len(candidate) > 800:
+                break
+            summary_text = candidate
 
     summary_state["summary"] = summary_text
     summary_state["recent_topics"] = topics
     summary_state["compacted_chatlog_lines"] = max(cursor, older_end)
+    if mark_reviewed or force:
+        summary_state["reviewed_chatlog_lines"] = len(chatlog_lines)
     summary_state["turns_since_compact"] = 0
     summary_state["total_compactions"] = int(summary_state.get("total_compactions") or 0) + 1
     summary_state["updated_at"] = cur_now
@@ -1363,13 +1383,15 @@ def _compact_locked(store, summary_state, ddir, user_id="owner", force=False, no
         "compacted": True,
         "reason": reason,
         "compacted_lines": len(uncompacted),
+        "reviewed_lines": int(summary_state.get("reviewed_chatlog_lines") or 0),
         "active_memories": len(active_after),
         "pruned": pruned,
         "summary_chars": len(summary_text),
     }
 
 
-def compact_context(state_dir, ddir, user_id="owner", force=False, now=None):
+def compact_context(state_dir, ddir, user_id="owner", force=False, now=None,
+                    custom_summary=None, mark_reviewed=False):
     """Run rolling summary compaction & memory pruning if triggered (or forced)."""
     cur_now = int(time.time()) if now is None else int(now)
     with memory_lock(state_dir):
@@ -1377,11 +1399,85 @@ def compact_context(state_dir, ddir, user_id="owner", force=False, now=None):
         sum_path = os.path.join(state_dir, MEMORY_SUMMARY_NAME)
         summary_state, _ = _read_json_or_quarantine(sum_path, _default_summary())
         res = _compact_locked(
-            store, summary_state, ddir, user_id=user_id, force=force, now=cur_now
+            store, summary_state, ddir, user_id=user_id, force=force, now=cur_now,
+            custom_summary=custom_summary, mark_reviewed=mark_reviewed,
         )
         _save_store_locked(state_dir, store)
         _atomic_json_write(sum_path, summary_state)
     return res
+
+
+def get_pending_review(state_dir, ddir, user_id="owner", max_chars=24000, now=None):
+    """Return unreviewed chatlog turns and active memories for daily 04:00 review."""
+    cur_now = int(time.time()) if now is None else int(now)
+    with memory_lock(state_dir):
+        store = _load_store_locked(state_dir, now=cur_now)
+        sum_path = os.path.join(state_dir, MEMORY_SUMMARY_NAME)
+        summary_state, _ = _read_json_or_quarantine(sum_path, _default_summary())
+
+    chatlog_path = os.path.join(ddir, CHATLOG_NAME)
+    chatlog_lines = []
+    try:
+        with open(chatlog_path, "r", encoding="utf-8", errors="replace") as f:
+            chatlog_lines = [ln.rstrip("\r\n") for ln in f if ln.strip()]
+    except OSError:
+        chatlog_lines = []
+
+    cursor = int(summary_state.get("reviewed_chatlog_lines") or 0)
+    if cursor > len(chatlog_lines):
+        cursor = 0
+    unreviewed = chatlog_lines[cursor:]
+    unreviewed_chars = sum(len(x) for x in unreviewed)
+    rolling_summary = _prompt_summary(summary_state)
+
+    if not unreviewed:
+        return {
+            "has_new": False,
+            "unreviewed_lines": 0,
+            "unreviewed_chars": 0,
+            "reviewed_cursor": cursor,
+            "total_lines": len(chatlog_lines),
+            "truncated": False,
+            "new_chatlog": [],
+            "active_memories": [],
+            "rolling_summary": rolling_summary,
+        }
+
+    budget = max(500, int(max_chars))
+    kept = []
+    used = 0
+    for ln in reversed(unreviewed):
+        line_cost = len(ln) + (1 if kept else 0)
+        if kept and used + line_cost > budget:
+            break
+        kept.append(ln if len(ln) <= budget else ln[:budget])
+        used += len(kept[-1])
+    kept.reverse()
+
+    active = [
+        {
+            "id": m["id"],
+            "content": m["content"],
+            "category": m.get("category", "fact"),
+            "importance": m.get("importance", 0.7),
+            "updated_at": m.get("updated_at", 0),
+        }
+        for m in store.get("memories", [])
+        if _is_active(m, cur_now) and (not user_id or m.get("user_id") == user_id)
+    ]
+    active.sort(key=lambda m: (m["importance"], m["updated_at"]), reverse=True)
+
+    return {
+        "has_new": True,
+        "unreviewed_lines": len(unreviewed),
+        "unreviewed_chars": unreviewed_chars,
+        "reviewed_cursor": cursor,
+        "total_lines": len(chatlog_lines),
+        "truncated": len(kept) < len(unreviewed),
+        "new_chatlog": kept,
+        "active_memories": active[:get_memory_max_active()],
+        "rolling_summary": rolling_summary,
+    }
 
 
 def _read_shared_context(state_dir, shared_max_age_hours=6, now=None):
@@ -1609,8 +1705,9 @@ def record_warm_turn(state_dir, chars_added, pending_remaining=False, now=None):
 
     max_turns = get_warm_max_turns()
     max_chars = get_warm_max_chars()
-    hard_turns = max_turns + 4
-    over_budget = (turns >= max_turns) or (chars >= max_chars)
+    over_turns = (max_turns > 0) and (turns >= max_turns)
+    over_chars = (chars >= max_chars)
+    over_budget = over_turns or over_chars
 
     if not over_budget:
         return {
@@ -1620,7 +1717,9 @@ def record_warm_turn(state_dir, chars_added, pending_remaining=False, now=None):
             "warm_handoff_deferred": False,
             "warm_handoff_reason": None,
         }
-    if pending_remaining and turns < hard_turns:
+    hard_turns = (max_turns + 4) if max_turns > 0 else 0
+    hard_chars = max_chars + 4000
+    if pending_remaining and (hard_turns == 0 or turns < hard_turns) and chars < hard_chars:
         return {
             "turns": turns,
             "chars": chars,

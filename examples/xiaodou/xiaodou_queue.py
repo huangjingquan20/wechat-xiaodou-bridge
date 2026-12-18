@@ -821,6 +821,61 @@ def _unlock_and_close(lock_f):
     lock_f.close()
 
 
+@contextlib.contextmanager
+def queue_wakeup(state_dir):
+    """Watch the directory before checking the queue, including atomic renames.
+
+    Notifications only shorten the existing bounded sleep. The locked queue
+    remains authoritative on every wakeup, including overflow or missed events.
+    """
+    fd = -1
+    try:
+        if sys.platform == "linux" and os.getenv("ILINK_QUEUE_NOTIFY", "1") != "0":
+            import ctypes
+            import select
+            import struct
+            libc = ctypes.CDLL(None)
+            fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            # IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE
+            if fd >= 0 and libc.inotify_add_watch(fd, os.fsencode(state_dir), 0x288) < 0:
+                os.close(fd)
+                fd = -1
+    except (AttributeError, ImportError, OSError):
+        if fd >= 0:
+            os.close(fd)
+        fd = -1
+
+    def wait(timeout):
+        end = time.monotonic() + timeout
+        try:
+            while timeout > 0:
+                if not select.select([fd], [], [], timeout)[0]:
+                    return
+                block = os.read(fd, 65536)
+                if not block:
+                    break
+                offset = 0
+                while offset < len(block):
+                    _, mask, _, size = struct.unpack_from("iIII", block, offset)
+                    offset += 16
+                    name = block[offset:offset + size].rstrip(b"\0")
+                    offset += size
+                    if (mask & 0x4000 or name == PENDING_NAME.encode()
+                            or (mask & 0x200 and name in (WARM_NAME.encode(),
+                                                         PROCESSING_NAME.encode()))):
+                        return
+                timeout = end - time.monotonic()
+        except (OSError, ValueError, struct.error):
+            pass
+        time.sleep(max(0, end - time.monotonic()))
+
+    try:
+        yield wait if fd >= 0 else time.sleep
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _cmd_check_single_shot(state_dir, ddir, wait_secs, args):
     wait_lock_path = os.path.join(state_dir, CRON_WAIT_LOCK_NAME)
     lock_f = _try_acquire_nb_lock(wait_lock_path)
@@ -834,23 +889,24 @@ def _cmd_check_single_shot(state_dir, ddir, wait_secs, args):
     start = time.monotonic()
     deadline = start + wait_secs
     try:
-        while True:
-            res = _check_once(
-                state_dir, ddir,
-                auto_claim=args.auto_claim,
-                chatlog_lines=args.chatlog_lines,
-                shared_max_age_hours=args.shared_max_age_hours,
-            )
-            if res["action"] != "no_work" or res.get("reason") != "idle":
-                res["waited_secs"] = round(time.monotonic() - start, 2)
-                print(json.dumps(res, ensure_ascii=False))
-                return 0
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                res["waited_secs"] = round(time.monotonic() - start, 2)
-                print(json.dumps(res, ensure_ascii=False))
-                return 0
-            time.sleep(min(0.5, remaining))
+        with queue_wakeup(state_dir) as wait_for_queue:
+            while True:
+                res = _check_once(
+                    state_dir, ddir,
+                    auto_claim=args.auto_claim,
+                    chatlog_lines=args.chatlog_lines,
+                    shared_max_age_hours=args.shared_max_age_hours,
+                )
+                if res["action"] != "no_work" or res.get("reason") != "idle":
+                    res["waited_secs"] = round(time.monotonic() - start, 2)
+                    print(json.dumps(res, ensure_ascii=False))
+                    return 0
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    res["waited_secs"] = round(time.monotonic() - start, 2)
+                    print(json.dumps(res, ensure_ascii=False))
+                    return 0
+                wait_for_queue(min(0.5, remaining))
     finally:
         _unlock_and_close(lock_f)
 
@@ -969,45 +1025,21 @@ def cmd_check(args):
     seg_wait = min(float(wait_secs), max(0.0, float(relay_until - time.time())))
     seg_deadline = start + seg_wait
     try:
-        while True:
-            res = _check_once(
-                state_dir, ddir,
-                auto_claim=args.auto_claim,
-                chatlog_lines=args.chatlog_lines,
-                shared_max_age_hours=args.shared_max_age_hours,
-            )
-            if res["action"] != "no_work" or res.get("reason") not in standby:
-                _clear_cron_relay_if_owner(state_dir, my_owner)
-                res["waited_secs"] = round(time.monotonic() - start, 2)
-                print(json.dumps(res, ensure_ascii=False))
-                return 0
-
-            now = int(time.time())
-            with queue_lock(state_dir):
-                cur = _read_cron_relay(state_dir)
-                if not cur or cur.get("owner") != my_owner or cur.get("handoff_to"):
-                    print(json.dumps({
-                        "action": "no_work",
-                        "reason": "handed_off",
-                        "waited_secs": round(time.monotonic() - start, 2),
-                    }, ensure_ascii=False))
+        with queue_wakeup(state_dir) as wait_for_queue:
+            while True:
+                res = _check_once(
+                    state_dir, ddir,
+                    auto_claim=args.auto_claim,
+                    chatlog_lines=args.chatlog_lines,
+                    shared_max_age_hours=args.shared_max_age_hours,
+                )
+                if res["action"] != "no_work" or res.get("reason") not in standby:
+                    _clear_cron_relay_if_owner(state_dir, my_owner)
+                    res["waited_secs"] = round(time.monotonic() - start, 2)
+                    print(json.dumps(res, ensure_ascii=False))
                     return 0
-                if now - last_hb >= 10:
-                    cur["heartbeat"] = now
-                    _write_cron_relay(state_dir, cur)
-                    last_hb = now
 
-            if now >= relay_until:
-                _clear_cron_relay_if_owner(state_dir, my_owner)
-                print(json.dumps({
-                    "action": "no_work",
-                    "reason": "relay_cap",
-                    "waited_secs": round(time.monotonic() - start, 2),
-                }, ensure_ascii=False))
-                return 0
-
-            remaining = seg_deadline - time.monotonic()
-            if remaining <= 0:
+                now = int(time.time())
                 with queue_lock(state_dir):
                     cur = _read_cron_relay(state_dir)
                     if not cur or cur.get("owner") != my_owner or cur.get("handoff_to"):
@@ -1017,16 +1049,41 @@ def cmd_check(args):
                             "waited_secs": round(time.monotonic() - start, 2),
                         }, ensure_ascii=False))
                         return 0
-                    cur["heartbeat"] = now
-                    _write_cron_relay(state_dir, cur)
-                print(json.dumps({
-                    "action": "continue_check",
-                    "remaining_secs": max(1, int(relay_until - now)),
-                    "waited_secs": round(time.monotonic() - start, 2),
-                }, ensure_ascii=False))
-                return 0
+                    if now - last_hb >= 10:
+                        cur["heartbeat"] = now
+                        _write_cron_relay(state_dir, cur)
+                        last_hb = now
 
-            time.sleep(max(0.05, min(0.5, remaining)))
+                if now >= relay_until:
+                    _clear_cron_relay_if_owner(state_dir, my_owner)
+                    print(json.dumps({
+                        "action": "no_work",
+                        "reason": "relay_cap",
+                        "waited_secs": round(time.monotonic() - start, 2),
+                    }, ensure_ascii=False))
+                    return 0
+
+                remaining = seg_deadline - time.monotonic()
+                if remaining <= 0:
+                    with queue_lock(state_dir):
+                        cur = _read_cron_relay(state_dir)
+                        if not cur or cur.get("owner") != my_owner or cur.get("handoff_to"):
+                            print(json.dumps({
+                                "action": "no_work",
+                                "reason": "handed_off",
+                                "waited_secs": round(time.monotonic() - start, 2),
+                            }, ensure_ascii=False))
+                            return 0
+                        cur["heartbeat"] = now
+                        _write_cron_relay(state_dir, cur)
+                    print(json.dumps({
+                        "action": "continue_check",
+                        "remaining_secs": max(1, int(relay_until - now)),
+                        "waited_secs": round(time.monotonic() - start, 2),
+                    }, ensure_ascii=False))
+                    return 0
+
+                wait_for_queue(max(0.05, min(0.5, remaining)))
     finally:
         _unlock_and_close(lock_f)
 

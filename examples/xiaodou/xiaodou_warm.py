@@ -74,6 +74,11 @@ def wait(state, continuing=False, session=None):
             return "TOTAL_CAP"
         end = marker["since"] + seconds("TOTAL", 6000)
         idle = marker["activity"] + marker.get("idle", seconds("IDLE", 3000))
+    with q.queue_wakeup(state) as wait_for_queue:
+        return _watch(state, path, pending, start, call, poll, end, idle, wait_for_queue)
+
+
+def _watch(state, path, pending, start, call, poll, end, idle, wait_for_queue):
     while True:
         with q.queue_lock(state):
             current = read(path)
@@ -93,7 +98,7 @@ def wait(state, continuing=False, session=None):
                 return "NEW_MESSAGES"
             if left <= 0:
                 return "CONTINUE_WAIT"
-        time.sleep(max(0.05, min(poll, left, max(0.05, min(end, idle) - now))))
+        wait_for_queue(max(0.05, min(poll, left, max(0.05, min(end, idle) - now))))
 
 
 if __name__ == "__main__":

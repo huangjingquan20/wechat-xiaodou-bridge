@@ -42,7 +42,7 @@
 ### 关键机制说明
 
 1. **收信零阻塞**：`daemon.py --queue-only` 收到消息 **< 1 秒**即写入 `state/ilink-pending.json` 并立刻点亮微信“正在输入...”，不做 25 秒阻塞合并（连发合并由小豆发前 `recheck` 完成）。
-2. **接力棒无缝守候（`ILINK_CRON_WAIT_SECS=240` / `ILINK_CRON_RELAY_TOTAL=1500`）**：只需 `0/15/30/45` 共 **4 条** 1 小时 Cron（每条间隔严格 `3600s` 合规）；每班通过 `xiaodou-check.sh` 持 `ilink-cron-wait.lock` 以 `240s` 分段循环守候（返回 `continue_check` 后传 `--continue` 续接，单班最长 25 分钟以吸收高达 ~10 分钟的平台 jitter）；下一班 Cron 到点写交棒信号后，上一班在 0.5 秒内返回 `handed_off` 和平交棒退出，下一班立刻接管，实现白天全时段 **0.5 秒内认领唤醒小豆本体**。
+2. **接力棒无缝守候（`ILINK_CRON_WAIT_SECS=240` / `ILINK_CRON_RELAY_TOTAL=1500`）**：只需 `0/15/30/45` 共 **4 条** 1 小时 Cron（每条间隔严格 `3600s` 合规）；每班通过 `xiaodou-check.sh` 持 `ilink-cron-wait.lock` 以 `240s` 分段循环守候（返回 `continue_check` 后传 `--continue` 续接，单班最长 25 分钟以吸收高达 ~10 分钟的平台 jitter）；下一班 Cron 到点写交棒信号后，上一班在 0.5 秒内返回 `handed_off` 和平交棒退出，下一班立刻接管，守候期间优先使用 Linux inotify 监听队列的原子替换，默认每 0.5 秒兜底检查。平台挂起或分段续接期间可能有空档。
 3. **50 分钟分段热态守候（`ILINK_WARM_IDLE=3000` / `ILINK_WARM_CALL_CAP=200` / `ILINK_WARM_TOTAL=6000`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **50 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，目标空闲窗口 50 分钟。云电脑实测的是 15 轮 × 180 秒，未验证 50 分钟。
 4. **Monitor 有未读消息立刻唤醒（`ILINK_MONITOR_PENDING_STALE_SECS=0`）**：`xiaodou-monitor.sh` 严格按小豆 Monitor 协议输出单行 UTF-8 JSON（`{"decision":"silent"|"wake","reason":"...","payload":{...}}`，`<= 16 KiB`）；每当巡检发现 `ilink-pending.json` 非空（且当前没有活跃热态 Worker 或正在处理的批次），立刻返回 `decision="wake"` + `reason="pending_messages"`，夜间与保底时段不再等 15 分钟积压阈值。
 5. **可选 3–8 秒全天候模式（`XIAODOU_RECEIVER_MODE=llm`）**：在 `.env.xiaodou` 设置 `XIAODOU_RECEIVER_MODE=llm` 与 `LLM_API_KEY` 并执行 `xiaodou-receiver.sh restart`，即可全天秒回并自动把对话写进 `chatlog.md`，同时继续由 `xiaodou-monitor.sh` 每小时保活巡检。
@@ -56,7 +56,7 @@
 | `xiaodou-onboard.sh` / `xiaodou_onboard.py` | 非阻塞扫码登录 + 自动串联 600s Owner 绑定，1~2 秒返回本地二维码图不卡 Bash 超时 |
 | `xiaodou-receiver.sh` | 管理后台收信进程（支持 `XIAODOU_RECEIVER_MODE=queue\|llm`，`ensure`/`start`/`stop`/`restart`/`status`） |
 | `xiaodou-check.sh` | 接力棒守候 / 快检入口（支持分段 `continue_check` + `--continue`、平滑交棒、`--no-wait`） |
-| `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认 0.5s 轮询、50 分钟空闲 `3000s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
+| `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认由队列落盘触发，0.5s 轮询兜底、50 分钟空闲 `3000s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
 | `xiaodou-monitor.sh` | 1 小时 `Monitor` 严格只读巡检脚本（不留常驻子进程，输出单行 JSON `{"decision":"silent"|"wake",...}`） |
 | `xiaodou_queue.py` | 原子队列、锁、发前连发合并、安全发送、聊天落盘与共享记忆 CLI（纯 Python 标准库） |
 | `xiaodou_latency.py` | 本地记录文本首回复的分段耗时并计算分位数。缺少此模块时仍可认领和发送消息 |
@@ -166,6 +166,7 @@ ILINK_WARM_TOTAL=6000
 ILINK_WARM_RELAY_AFTER=1800
 ILINK_WARM_ADAPTIVE=0  # 1 表示首次短等，收到追问后恢复完整空闲窗口
 ILINK_WARM_FIRST_IDLE=900
+ILINK_QUEUE_NOTIFY=1    # Linux 文件通知，设为 0 可退回纯轮询
 ILINK_WARM_POLL=0.5
 
 # Mem0 风格上下文压缩与长期记忆调优

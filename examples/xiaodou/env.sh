@@ -52,6 +52,8 @@ export ILINK_WARM_TOTAL="${ILINK_WARM_TOTAL:-6000}"
 export ILINK_WARM_RELAY_AFTER="${ILINK_WARM_RELAY_AFTER:-1800}"
 export ILINK_WARM_ADAPTIVE="${ILINK_WARM_ADAPTIVE:-0}"
 export ILINK_WARM_FIRST_IDLE="${ILINK_WARM_FIRST_IDLE:-900}"
+# Wake on Linux queue changes, with bounded polling as a fallback.
+export ILINK_QUEUE_NOTIFY="${ILINK_QUEUE_NOTIFY:-1}"
 export ILINK_WARM_POLL="${ILINK_WARM_POLL:-0.5}"
 
 # Receiver mode:

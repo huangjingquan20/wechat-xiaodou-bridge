@@ -49,18 +49,18 @@
   xiaodou-monitor.sh                0/15/30/45 0,7-23 * * *（Asia/Shanghai）
    · 严格只读、不留子进程              · 每条间隔均 = 3600s 完全合规
    · 空闲 decision=silent             · 240s 分段 continue_check 连续守候（单班最长 25 分钟抗抖动）
-   · 有未读/掉线/过期立即 wake          · 下一班到点 0.5 秒平滑交棒，queue 落盘 0.5 秒唤醒小豆本体
+   · 有未读/掉线/过期立即 wake          · 下一班到点交棒，Linux 队列落盘触发检查
         │                                 │
         └────────────────┬────────────────┘
                          ▼
    xiaodou-warm-wait.sh（50 分钟热态连聊：每段 200s < 300s，CONTINUE_WAIT + --continue 无缝续接）
-   · 回复后连续 50 分钟内发追问，0.5 秒轮询检出并 ~5–15 秒秒回（每段最多 200 秒，50 分钟为目标值）
+   · 回复后连续 50 分钟内发追问，文件通知触发，默认每 0.5 秒兜底检查（每段最多 200 秒，50 分钟为目标值）
 ```
 
 | 方案 / 环节 | 模式 A：小豆本体回复（默认） | 模式 B：`XIAODOU_RECEIVER_MODE=llm`（可选） |
 | --- | --- | --- |
 | **谁来思考回复** | **小豆本体**（可用小豆自带工具/联网/连接器/记忆） | 任意 OpenAI 兼容 API（火山方舟豆包 / DeepSeek 等） |
-| **冷启动首条等待** | 白天 `07:00–01:00` 接力棒无缝覆盖下 **queue 落盘 ~0.5 秒内认领唤醒**；凌晨依靠 1h Monitor 保底 | **随时 3–8 秒直接秒回**（`LLM_MERGE_WINDOW=3`） |
+| **冷启动首条等待** | 白天 `07:00–01:00` 守候脚本运行时，队列落盘即通知，平台续接可能有空档；凌晨依靠 1h Monitor 保底 | **随时 3–8 秒直接秒回**（`LLM_MERGE_WINDOW=3`） |
 | **聊起来后的追问** | **50 分钟内 ~5–15 秒秒回**（`200s × 15` 分段热态守候，实测为 15 轮 × 180 秒，尚未验证 50 分钟） | **约 3–8 秒秒回** |
 | **闲置额外消耗** | Monitor 闲置 `decision=silent` **0 消耗** | 0 小豆额度消耗，仅按实际消息调外部 API |
 | **对话记录与保活** | 写入 `chatlog.md` + `memory-events.jsonl`，1h Monitor 保活 | 同样自动写入 `chatlog.md`，1h Monitor 保活 |
@@ -95,7 +95,7 @@
 | 任务类型 | 频率 / 参数 | 执行内容 | 作用 |
 | --- | --- | --- | --- |
 | **全天保活 + 唤醒 Monitor（必配）** | `poll_interval_secs=3600`（每 1 小时），`script_timeout_secs=60` | `bash <REPO>/examples/xiaodou/xiaodou-monitor.sh`（严格只读） | 0 消耗巡检；有未读消息、收信掉线或 Token 过期立即唤醒 |
-| **白天接力棒 Cron（默认必配 4 条）** | `0/15/30/45 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-16,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh`（分段 `continue_check` + 平滑交棒）与 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，0.5 秒无缝唤醒 + 抗 10 分钟 jitter + 50 分钟热态连聊 |
+| **白天接力棒 Cron（默认必配 4 条）** | `0/15/30/45 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-16,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh`（分段 `continue_check` + 平滑交棒）与 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，文件通知唤醒 + 抗 10 分钟 jitter + 50 分钟热态连聊 |
 | **月度运维 Cron（可选）** | `0 4 1 * *`（每月 1 日 04:00） | `rotate-chatlog` + `prune-media` | 归档往月聊天记录并清理过期媒体 |
 
 ---

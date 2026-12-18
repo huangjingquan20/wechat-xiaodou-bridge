@@ -53,6 +53,31 @@ class RelayTests(unittest.TestCase):
         # relay=True is disabled and never hijacks a cold check.
         self.assertIsNone(warm.renew(self.s, "A", relay=True, now=now + 2000))
 
+    @unittest.skipUnless(sys.platform == "linux", "inotify requires Linux")
+    def test_rename_before_wait_wakes_without_polling(self):
+        with patch.dict(os.environ, ILINK_QUEUE_NOTIFY="1"), q.queue_wakeup(self.s) as wait:
+            if wait is time.sleep:
+                self.skipTest("inotify unavailable")
+            self.add("A")
+            start = time.monotonic()
+            wait(2)
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertTrue(q.claim_pending(self.s, self.d)["claimed"])
+
+    def test_notify_unavailable_falls_back_to_bounded_sleep(self):
+        with patch.dict(os.environ, ILINK_QUEUE_NOTIFY="1"), patch("ctypes.CDLL", side_effect=OSError):
+            with q.queue_wakeup(self.s) as wait:
+                self.assertIs(wait, time.sleep)
+        with patch.dict(os.environ, ILINK_QUEUE_NOTIFY="0"), q.queue_wakeup(self.s) as wait:
+            self.assertIs(wait, time.sleep)
+
+    def test_unrelated_events_do_not_wake_queue(self):
+        with q.queue_wakeup(self.s) as wait:
+            (self.root / "state" / "other").write_text("noise")
+            start = time.monotonic()
+            wait(.08)
+            self.assertGreaterEqual(time.monotonic() - start, .07)
+
     def test_relay_stays_across_warm_expiry(self):
         warm.renew(self.s)
         self.add("A")
@@ -133,7 +158,7 @@ class RelayTests(unittest.TestCase):
         with patch.object(time, "time", lambda: clock[0]), \
                 patch.object(time, "monotonic", lambda: clock[0]), \
                 patch.object(time, "sleep", advance), \
-                patch.dict(os.environ, ILINK_WARM_CALL_CAP="200"):
+                patch.dict(os.environ, ILINK_WARM_CALL_CAP="200", ILINK_QUEUE_NOTIFY="0"):
             warm.renew(self.s, "A")
             for i in range(15):
                 output = warm.wait(self.s, i != 0, "ignored-session")

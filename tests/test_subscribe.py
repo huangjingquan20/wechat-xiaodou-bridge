@@ -97,6 +97,8 @@ class SubscribeTest(unittest.TestCase):
         self.assertEqual(len(ilink.WELCOME_IMAGES), 3)
         for img_path in ilink.WELCOME_IMAGES:
             self.assertTrue(os.path.isfile(img_path), img_path)
+        self.assertEqual(len(ilink.WELCOME_FOOTER_MESSAGES), 1)
+        self.assertIn("朋友圈", ilink.WELCOME_FOOTER_MESSAGES[0])
 
     def test_cli_dispatch(self):
         code, out = run_cmd(ilink.main, ["ilink.py", "subscribe", "o9"])

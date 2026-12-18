@@ -138,13 +138,15 @@ class BindTest(unittest.TestCase):
         owner = read_json("owner.json")
         self.assertEqual(owner["owner_id"], "owner-1")
         self.assertEqual(owner["owner_ids"], ["owner-1"])
-        # 2 text bubbles + 3 lossless image bubbles, in exact order, latest ctx.
+        # 2 text bubbles + 3 lossless image bubbles + footer boundary note, in exact order, latest ctx.
         expected_texts = [("text", t) for t in ilink.WELCOME_MESSAGES]
         expected_images = [("image", f"enc-{i}") for i in range(len(ilink.WELCOME_IMAGES))]
+        expected_footer = [("text", t) for t in ilink.WELCOME_FOOTER_MESSAGES]
         self.assertEqual(len(ilink.WELCOME_MESSAGES), 2)
         self.assertEqual(len(ilink.WELCOME_IMAGES), 3)
+        self.assertEqual(len(ilink.WELCOME_FOOTER_MESSAGES), 1)
         self.assertEqual([p for _, _, p in self.api.sent],
-                         expected_texts + expected_images)
+                         expected_texts + expected_images + expected_footer)
         # Raw bytes uploaded verbatim without compression or re-encoding.
         self.assertEqual(len(self.uploads), 3)
         for (to_id, data_bytes, mtype, _), path in zip(self.uploads, ilink.WELCOME_IMAGES):
@@ -219,9 +221,11 @@ class BindTest(unittest.TestCase):
         code, out = run_bind()
         self.assertEqual(code, 0)
         self.assertIn("BIND_OK:owner-1", out)
-        expected_rest = [("text", t) for t in ilink.WELCOME_MESSAGES[1:]] + [
-            ("image", f"enc-{i}") for i in range(len(ilink.WELCOME_IMAGES))
-        ]
+        expected_rest = (
+            [("text", t) for t in ilink.WELCOME_MESSAGES[1:]]
+            + [("image", f"enc-{i}") for i in range(len(ilink.WELCOME_IMAGES))]
+            + [("text", t) for t in ilink.WELCOME_FOOTER_MESSAGES]
+        )
         self.assertEqual([p for _, _, p in self.api.sent[sent_before:]],
                          expected_rest)
         with open(ilink.SESSION_FILE) as f:
@@ -244,8 +248,9 @@ class BindTest(unittest.TestCase):
         code, out = run_bind()
         self.assertEqual(code, 0)
         self.assertIn("BIND_OK:owner-1", out)
-        # Only the 2nd and 3rd images remain.
-        self.assertEqual(len(self.api.sent) - sent_before, 2)
+        # Only the 2nd and 3rd images plus the footer note remain.
+        self.assertEqual(len(self.api.sent) - sent_before,
+                         2 + len(ilink.WELCOME_FOOTER_MESSAGES))
         self.assertEqual(ilink.load_seen(), ["8"])
         self.assertEqual(read_json("bind_state.json"), {})
 

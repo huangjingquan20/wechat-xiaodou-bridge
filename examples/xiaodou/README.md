@@ -22,11 +22,11 @@
               state/ilink-pending.json                           XIAODOU_RECEIVER_MODE=llm
                          │                                       （3–8s 即时回复 + 同步写 chatlog.md）
         ┌────────────────┴────────────────┐
-        ▼ 全天 24h（每 1 小时 Monitor）    ▼ 白天错峰 1h 接力 Cron（最多 12 条）
-  xiaodou-monitor.sh                0/5/10/.../55 0,7-23 * * *（Asia/Shanghai）
+        ▼ 全天 24h（每 1 小时 Monitor）    ▼ 白天错峰接力棒 Cron（4 条，每 15 分钟无缝交棒）
+  xiaodou-monitor.sh                0/15/30/45 0,7-23 * * *（Asia/Shanghai）
    · 严格只读、不留子进程              · 每条自身间隔严格 = 3600s 合规
-   · 空闲 decision=silent（0 消耗）    · 调 xiaodou-check.sh 前台轻守 240s（<300s）
-   · 有未读消息(pending_messages)/掉线/过期立刻 decision=wake
+   · 空闲 decision=silent（0 消耗）    · 240s 分段 continue_check + 平滑交棒，单班兜底 25 分钟抗抖动
+   · 有未读消息(pending_messages)/掉线/过期立刻 decision=wake（queue 已有接力棒在守时静默不撞车）
         │                                 │
         └────────────────┬────────────────┘
                          ▼
@@ -42,7 +42,7 @@
 ### 关键机制说明
 
 1. **收信零阻塞**：`daemon.py --queue-only` 收到消息 **< 1 秒**即写入 `state/ilink-pending.json` 并立刻点亮微信“正在输入...”，不做 25 秒阻塞合并（连发合并由小豆发前 `recheck` 完成）。
-2. **合法错峰接力（`ILINK_CRON_WAIT_SECS=240`）**：每条 1 小时 Cron 间隔严格为 `3600s` 完全合规；启动后 `xiaodou-check.sh` 持非阻塞 `ilink-cron-wait.lock` 前台轻守 `240s`（安全低于 `300s` Bash 上限），最多 12 条分 3 批渐进错峰（每 5 分钟一班）即可覆盖白天 ~80% 时段，消息落地 1 秒内认领，冷启动压进 **10–30 秒级**。
+2. **接力棒无缝守候（`ILINK_CRON_WAIT_SECS=240` / `ILINK_CRON_RELAY_TOTAL=1500`）**：只需 `0/15/30/45` 共 **4 条** 1 小时 Cron（每条间隔严格 `3600s` 合规）；每班通过 `xiaodou-check.sh` 持 `ilink-cron-wait.lock` 以 `240s` 分段循环守候（返回 `continue_check` 后传 `--continue` 续接，单班最长 25 分钟以吸收高达 ~10 分钟的平台 jitter）；下一班 Cron 到点写交棒信号后，上一班在 0.5 秒内返回 `handed_off` 和平交棒退出，下一班立刻接管，实现白天全时段 **0.5 秒内认领唤醒小豆本体**。
 3. **50 分钟分段热态守候（`ILINK_WARM_IDLE=3000` / `ILINK_WARM_CALL_CAP=200` / `ILINK_WARM_TOTAL=6000`）**：为在不撞上 `300s` Bash 超时上限的前提下实现完整 **50 分钟热态连聊**，`xiaodou-warm-wait.sh` 每 200 秒输出一次 `CONTINUE_WAIT`（保留 `ilink-warm.json` 心跳），Agent 立即传 `--continue` 续接，目标空闲窗口 50 分钟。云电脑实测的是 15 轮 × 180 秒，未验证 50 分钟。
 4. **Monitor 有未读消息立刻唤醒（`ILINK_MONITOR_PENDING_STALE_SECS=0`）**：`xiaodou-monitor.sh` 严格按小豆 Monitor 协议输出单行 UTF-8 JSON（`{"decision":"silent"|"wake","reason":"...","payload":{...}}`，`<= 16 KiB`）；每当巡检发现 `ilink-pending.json` 非空（且当前没有活跃热态 Worker 或正在处理的批次），立刻返回 `decision="wake"` + `reason="pending_messages"`，夜间与保底时段不再等 15 分钟积压阈值。
 5. **可选 3–8 秒全天候模式（`XIAODOU_RECEIVER_MODE=llm`）**：在 `.env.xiaodou` 设置 `XIAODOU_RECEIVER_MODE=llm` 与 `LLM_API_KEY` 并执行 `xiaodou-receiver.sh restart`，即可全天秒回并自动把对话写进 `chatlog.md`，同时继续由 `xiaodou-monitor.sh` 每小时保活巡检。
@@ -55,7 +55,7 @@
 | `xiaodou-setup.sh` | 一键环境检查、安装依赖（`cryptography` + 可选 `qrcode[pil]`）与 `preflight` 预检 |
 | `xiaodou-onboard.sh` / `xiaodou_onboard.py` | 非阻塞扫码登录 + 自动串联 600s Owner 绑定，1~2 秒返回本地二维码图不卡 Bash 超时 |
 | `xiaodou-receiver.sh` | 管理后台收信进程（支持 `XIAODOU_RECEIVER_MODE=queue\|llm`，`ensure`/`start`/`stop`/`restart`/`status`） |
-| `xiaodou-check.sh` | Cron / 手动巡检入口（自动保活收信 + 一步认领与上下文加载，支持 `--no-wait`） |
+| `xiaodou-check.sh` | 接力棒守候 / 快检入口（支持分段 `continue_check` + `--continue`、平滑交棒、`--no-wait`） |
 | `xiaodou-warm-wait.sh` | 小豆分段热态守候（默认 0.5s 轮询、50 分钟空闲 `3000s`、每段 `200s` < `300s` 超时、`CONTINUE_WAIT` + `--continue`） |
 | `xiaodou-monitor.sh` | 1 小时 `Monitor` 严格只读巡检脚本（不留常驻子进程，输出单行 JSON `{"decision":"silent"|"wake",...}`） |
 | `xiaodou_queue.py` | 原子队列、锁、发前连发合并、安全发送、聊天落盘与共享记忆 CLI（纯 Python 标准库） |
@@ -155,8 +155,9 @@ ILINK_MONITOR_PENDING_STALE_SECS=0
 # LLM_MODEL=<endpoint-or-model>
 # LLM_MERGE_WINDOW=3
 
-# Cron 前台接力守候秒数（默认 240s < 300s 超时；传 --no-wait 可临时覆盖为 0）
+# Cron 接力棒分段守候参数（每段 240s < 300s 超时；单班最长 1500s=25min 抗平台 jitter；传 --no-wait 可 0s 快检）
 ILINK_CRON_WAIT_SECS=240
+ILINK_CRON_RELAY_TOTAL=1500
 
 # 热态守候参数（50 分钟待机，每段 200s 安全低于 300s Bash 上限）
 ILINK_WARM_IDLE=3000

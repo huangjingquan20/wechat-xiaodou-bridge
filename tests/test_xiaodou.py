@@ -547,7 +547,17 @@ class XiaodouQueueCliTest(unittest.TestCase):
             self.assertEqual(reasons_warm, [])
             os.remove(warm)
 
-            # 3. Fresh processing in flight: stays silent.
+            # 3. Active baton relay holding lock: stays silent.
+            with mock.patch.object(xq, "_is_flock_held_by_other", return_value=True):
+                decision_relay, reasons_relay, details_relay = xq.evaluate_monitor_check(
+                    self.state, self.data, offline=True, now=now,
+                    health_runner=lambda: (0, "verdict: OK"),
+                )
+            self.assertEqual(decision_relay, "silent")
+            self.assertEqual(reasons_relay, [])
+            self.assertTrue(details_relay["cron_relay_active"])
+
+            # 4. Fresh processing in flight: stays silent.
             proc = os.path.join(self.state, "ilink-processing.json")
             with open(proc, "w", encoding="utf-8") as f:
                 json.dump({"msgs": [{"message_id": "in-flight"}]}, f)
@@ -658,6 +668,122 @@ class XiaodouShellScriptsTest(unittest.TestCase):
         )
         self.assertEqual(r_bad.returncode, 2)
 
+    def test_check_relay_continue_check_and_relay_cap(self):
+        check_sh = os.path.join(XIAODOU_DIR, "xiaodou-check.sh")
+        r1 = subprocess.run(
+            ["bash", check_sh, "--no-ensure", "--wait", "1", "--total-secs", "3"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        res1 = json.loads(r1.stdout.strip())
+        self.assertEqual(res1["action"], "continue_check")
+        self.assertGreaterEqual(res1["remaining_secs"], 1)
+        relay_path = os.path.join(self.state, "ilink-cron-relay.json")
+        self.assertTrue(os.path.exists(relay_path))
+
+        r2 = subprocess.run(
+            ["bash", check_sh, "--no-ensure", "--wait", "5", "--continue"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        res2 = json.loads(r2.stdout.strip())
+        self.assertEqual(res2, {
+            "action": "no_work",
+            "reason": "relay_cap",
+            "waited_secs": res2.get("waited_secs"),
+        })
+        self.assertFalse(os.path.exists(relay_path))
+
+    def test_check_relay_baton_handoff_zero_gap(self):
+        check_sh = os.path.join(XIAODOU_DIR, "xiaodou-check.sh")
+        relay_path = os.path.join(self.state, "ilink-cron-relay.json")
+
+        p1 = subprocess.Popen(
+            ["bash", check_sh, "--no-ensure", "--wait", "8", "--total-secs", "30"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        # Wait until shift 1 has acquired the relay lock and written metadata.
+        for _ in range(40):
+            if os.path.exists(relay_path):
+                break
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(relay_path))
+        with open(relay_path, encoding="utf-8") as f:
+            owner1 = json.load(f)["owner"]
+
+        p2 = subprocess.Popen(
+            ["bash", check_sh, "--no-ensure", "--wait", "8", "--total-secs", "30"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        out1, err1 = p1.communicate(timeout=8)
+        self.assertEqual(p1.returncode, 0, err1)
+        res1 = json.loads(out1.strip())
+        self.assertEqual(res1["action"], "no_work")
+        self.assertEqual(res1["reason"], "handed_off")
+
+        # Wait for shift 2 to write its own owner before dropping a message.
+        owner2 = owner1
+        for _ in range(40):
+            if os.path.exists(relay_path):
+                try:
+                    with open(relay_path, encoding="utf-8") as f:
+                        owner2 = json.load(f).get("owner", owner1)
+                except Exception:
+                    pass
+                if owner2 != owner1:
+                    break
+            time.sleep(0.05)
+        self.assertNotEqual(owner2, owner1)
+
+        with open(os.path.join(self.state, "ilink-pending.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump({"msgs": [{
+                "message_id": "baton-1", "from_user_id": "u1",
+                "context_token": "ctx-b1", "text": "接棒秒回测试",
+            }]}, f, ensure_ascii=False)
+
+        out2, err2 = p2.communicate(timeout=8)
+        self.assertEqual(p2.returncode, 0, err2)
+        res2 = json.loads(out2.strip())
+        self.assertEqual(res2["action"], "work")
+        self.assertTrue(res2["claimed"])
+        self.assertEqual(res2["batch"]["first_message_id"], "baton-1")
+
+    def test_check_relay_continue_yields_when_successor_took_over(self):
+        check_sh = os.path.join(XIAODOU_DIR, "xiaodou-check.sh")
+        relay_path = os.path.join(self.state, "ilink-cron-relay.json")
+
+        p_succ = subprocess.Popen(
+            ["bash", check_sh, "--no-ensure", "--wait", "6", "--total-secs", "20"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            for _ in range(40):
+                if os.path.exists(relay_path):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(relay_path))
+
+            r_cont = subprocess.run(
+                ["bash", check_sh, "--no-ensure", "--wait", "4", "--continue"],
+                env=self.env, capture_output=True, text=True, timeout=6,
+            )
+            self.assertEqual(r_cont.returncode, 0, r_cont.stderr)
+            self.assertEqual(
+                json.loads(r_cont.stdout.strip()),
+                {"action": "no_work", "reason": "handed_off"},
+            )
+
+            # Also verify Monitor stays silent on fresh pending while relay holds lock.
+            pend = os.path.join(self.state, "ilink-pending.json")
+            with open(pend, "w", encoding="utf-8") as f:
+                json.dump({"msgs": [{"message_id": "m-relay"}]}, f)
+            p_succ.communicate(timeout=8)
+        finally:
+            if p_succ.poll() is None:
+                p_succ.kill()
+                p_succ.wait()
+
     def test_warm_wait_detects_new_messages_within_seconds(self):
         env = dict(self.env, ILINK_WARM_IDLE="10", ILINK_WARM_CALL_CAP="10")
         proc = subprocess.Popen(
@@ -693,18 +819,20 @@ class XiaodouShellScriptsTest(unittest.TestCase):
             [
                 "bash", "-c",
                 'unset ILINK_WARM_IDLE ILINK_WARM_CALL_CAP ILINK_WARM_TOTAL '
+                'ILINK_CRON_WAIT_SECS ILINK_CRON_RELAY_TOTAL '
                 'ILINK_DYNAMIC_CONTEXT ILINK_SEMANTIC_SEARCH ILINK_LATENCY_ENABLED; '
                 f'ILINK_DATA_DIR={self.data!r} ILINK_HOOK_STATE_DIR={self.state!r} '
                 f'source {env_sh!r}; '
-                'printf "%s %s %s %s %s %s\\n" "$ILINK_WARM_IDLE" '
+                'printf "%s %s %s %s %s %s %s %s\\n" "$ILINK_WARM_IDLE" '
                 '"$ILINK_WARM_CALL_CAP" "$ILINK_WARM_TOTAL" '
+                '"$ILINK_CRON_WAIT_SECS" "$ILINK_CRON_RELAY_TOTAL" '
                 '"$ILINK_DYNAMIC_CONTEXT" "$ILINK_SEMANTIC_SEARCH" '
                 '"$ILINK_LATENCY_ENABLED"',
             ],
             env=self.env, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "3000 200 6000 1 1 1")
+        self.assertEqual(r.stdout.strip(), "3000 200 6000 240 1500 1 1 1")
 
     def test_receiver_sh_ensure_monitor_and_stop_end_to_end(self):
         # Provide a fast fake ilink.py so daemon.py --queue-only loops cleanly offline.

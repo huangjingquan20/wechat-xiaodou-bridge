@@ -34,6 +34,12 @@ export ILINK_BRIDGE_NAME="${ILINK_BRIDGE_NAME:-wechat-xiaodou-bridge}"
 # Pass `--no-wait` (or `--wait 0`) when running an instant check from Monitor.
 export ILINK_CRON_WAIT_SECS="${ILINK_CRON_WAIT_SECS:-240}"
 
+# Total standby ceiling (seconds) per Cron shift in baton-relay mode.
+# With 4 staggered Crons (every 15 min = 900s), 1500s (25 min) absorbs up to
+# ~10 min of platform jitter while handing off immediately (<1s) when the next
+# Cron arrives. Set to 0 to fall back to single-shot ILINK_CRON_WAIT_SECS.
+export ILINK_CRON_RELAY_TOTAL="${ILINK_CRON_RELAY_TOTAL:-1500}"
+
 # Segmented warm-wait tuning for Xiaodou's 300s single Bash tool call timeout:
 #   ILINK_WARM_IDLE=3000     -> 50-minute idle follow-up window per reply
 #   ILINK_WARM_CALL_CAP=200  -> each Bash call caps at 200s (< 300s) and prints

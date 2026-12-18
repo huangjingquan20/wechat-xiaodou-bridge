@@ -45,6 +45,7 @@ except Exception:  # fallback if standalone copy omits sibling module
 DRIVER_LOCK_NAME = "ilink-driver.lock"
 QUEUE_LOCK_NAME = "ilink-queue.lock"
 CRON_WAIT_LOCK_NAME = "ilink-cron-wait.lock"
+CRON_RELAY_NAME = "ilink-cron-relay.json"
 PENDING_NAME = "ilink-pending.json"
 PROCESSING_NAME = "ilink-processing.json"
 WARM_NAME = "ilink-warm.json"
@@ -778,23 +779,45 @@ def _check_once(state_dir, ddir, auto_claim=False, chatlog_lines=30,
     return {"action": "no_work", "reason": "idle"}
 
 
-def cmd_check(args):
-    state_dir = get_state_dir()
-    ddir = get_data_dir()
-    wait_secs = max(0, int(args.wait))
+def _read_cron_relay(state_dir):
+    path = os.path.join(state_dir, CRON_RELAY_NAME)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
-    res = _check_once(
-        state_dir, ddir,
-        auto_claim=args.auto_claim,
-        chatlog_lines=args.chatlog_lines,
-        shared_max_age_hours=args.shared_max_age_hours,
-    )
-    if res["action"] != "no_work" or res.get("reason") != "idle" or wait_secs <= 0:
-        print(json.dumps(res, ensure_ascii=False))
-        return 0
 
-    # Micro-wait inside a 1-minute Cron turn: acquire non-blocking lock so
-    # overlapping Cron turns never pile up.
+def _write_cron_relay(state_dir, data):
+    _atomic_json_write(os.path.join(state_dir, CRON_RELAY_NAME), data)
+
+
+def _clear_cron_relay_if_owner(state_dir, owner):
+    if not owner:
+        return
+    path = os.path.join(state_dir, CRON_RELAY_NAME)
+    with queue_lock(state_dir):
+        cur = _read_cron_relay(state_dir)
+        if cur.get("owner") == owner:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+
+
+def _unlock_and_close(lock_f):
+    if lock_f is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    lock_f.close()
+
+
+def _cmd_check_single_shot(state_dir, ddir, wait_secs, args):
     wait_lock_path = os.path.join(state_dir, CRON_WAIT_LOCK_NAME)
     lock_f = _try_acquire_nb_lock(wait_lock_path)
     if lock_f is None:
@@ -825,12 +848,178 @@ def cmd_check(args):
                 return 0
             time.sleep(min(0.5, remaining))
     finally:
+        _unlock_and_close(lock_f)
+
+
+def cmd_check(args):
+    state_dir = get_state_dir()
+    ddir = get_data_dir()
+    wait_secs = max(0, int(args.wait))
+    total_secs = max(0, int(getattr(args, "total_secs", 0) or 0))
+    continuing = bool(getattr(args, "continuing", False))
+    handoff_wait = max(0.5, float(getattr(args, "handoff_wait", 6.0) or 6.0))
+
+    res = _check_once(
+        state_dir, ddir,
+        auto_claim=args.auto_claim,
+        chatlog_lines=args.chatlog_lines,
+        shared_max_age_hours=args.shared_max_age_hours,
+    )
+    if res["action"] != "no_work" or res.get("reason") != "idle" or wait_secs <= 0:
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if total_secs <= 0 and not continuing:
+        return _cmd_check_single_shot(state_dir, ddir, wait_secs, args)
+
+    wait_lock_path = os.path.join(state_dir, CRON_WAIT_LOCK_NAME)
+    my_owner = ""
+    relay_until = 0
+    lock_f = None
+
+    if continuing:
+        lock_f = _try_acquire_nb_lock(wait_lock_path)
+        if lock_f is None:
+            print(json.dumps(
+                {"action": "no_work", "reason": "handed_off"},
+                ensure_ascii=False,
+            ))
+            return 0
         try:
-            if fcntl is not None:
-                fcntl.flock(lock_f, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock_f.close()
+            now = int(time.time())
+            with queue_lock(state_dir):
+                data = _read_cron_relay(state_dir)
+                if not data or not data.get("owner") or int(data.get("until") or 0) <= now:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(os.path.join(state_dir, CRON_RELAY_NAME))
+                    print(json.dumps(
+                        {"action": "no_work", "reason": "relay_cap"},
+                        ensure_ascii=False,
+                    ))
+                    return 0
+                if data.get("handoff_to"):
+                    print(json.dumps(
+                        {"action": "no_work", "reason": "handed_off"},
+                        ensure_ascii=False,
+                    ))
+                    return 0
+                my_owner = str(data["owner"])
+                relay_until = int(data["until"])
+                data["heartbeat"] = now
+                _write_cron_relay(state_dir, data)
+        except Exception:
+            _unlock_and_close(lock_f)
+            raise
+    else:
+        my_owner = f"relay-{os.getpid()}-{int(time.time() * 1000)}-{os.urandom(3).hex()}"
+        lock_f = _try_acquire_nb_lock(wait_lock_path)
+        if lock_f is None:
+            with queue_lock(state_dir):
+                existing = _read_cron_relay(state_dir)
+                if existing:
+                    existing["handoff_to"] = my_owner
+                    _write_cron_relay(state_dir, existing)
+            handoff_deadline = time.monotonic() + handoff_wait
+            while True:
+                res = _check_once(
+                    state_dir, ddir,
+                    auto_claim=args.auto_claim,
+                    chatlog_lines=args.chatlog_lines,
+                    shared_max_age_hours=args.shared_max_age_hours,
+                )
+                if res["action"] != "no_work" or res.get("reason") != "idle":
+                    print(json.dumps(res, ensure_ascii=False))
+                    return 0
+                lock_f = _try_acquire_nb_lock(wait_lock_path)
+                if lock_f is not None:
+                    break
+                if time.monotonic() >= handoff_deadline:
+                    print(json.dumps(
+                        {"action": "no_work", "reason": "cron_waiter_active"},
+                        ensure_ascii=False,
+                    ))
+                    return 0
+                time.sleep(0.15)
+        try:
+            now = int(time.time())
+            relay_until = now + total_secs
+            with queue_lock(state_dir):
+                _write_cron_relay(state_dir, {
+                    "owner": my_owner,
+                    "started_at": now,
+                    "until": relay_until,
+                    "heartbeat": now,
+                    "handoff_to": "",
+                })
+        except Exception:
+            _unlock_and_close(lock_f)
+            raise
+
+    start = time.monotonic()
+    last_hb = int(time.time())
+    seg_wait = min(float(wait_secs), max(0.0, float(relay_until - time.time())))
+    seg_deadline = start + seg_wait
+    try:
+        while True:
+            res = _check_once(
+                state_dir, ddir,
+                auto_claim=args.auto_claim,
+                chatlog_lines=args.chatlog_lines,
+                shared_max_age_hours=args.shared_max_age_hours,
+            )
+            if res["action"] != "no_work" or res.get("reason") != "idle":
+                _clear_cron_relay_if_owner(state_dir, my_owner)
+                res["waited_secs"] = round(time.monotonic() - start, 2)
+                print(json.dumps(res, ensure_ascii=False))
+                return 0
+
+            now = int(time.time())
+            with queue_lock(state_dir):
+                cur = _read_cron_relay(state_dir)
+                if not cur or cur.get("owner") != my_owner or cur.get("handoff_to"):
+                    print(json.dumps({
+                        "action": "no_work",
+                        "reason": "handed_off",
+                        "waited_secs": round(time.monotonic() - start, 2),
+                    }, ensure_ascii=False))
+                    return 0
+                if now - last_hb >= 10:
+                    cur["heartbeat"] = now
+                    _write_cron_relay(state_dir, cur)
+                    last_hb = now
+
+            if now >= relay_until:
+                _clear_cron_relay_if_owner(state_dir, my_owner)
+                print(json.dumps({
+                    "action": "no_work",
+                    "reason": "relay_cap",
+                    "waited_secs": round(time.monotonic() - start, 2),
+                }, ensure_ascii=False))
+                return 0
+
+            remaining = seg_deadline - time.monotonic()
+            if remaining <= 0:
+                with queue_lock(state_dir):
+                    cur = _read_cron_relay(state_dir)
+                    if not cur or cur.get("owner") != my_owner or cur.get("handoff_to"):
+                        print(json.dumps({
+                            "action": "no_work",
+                            "reason": "handed_off",
+                            "waited_secs": round(time.monotonic() - start, 2),
+                        }, ensure_ascii=False))
+                        return 0
+                    cur["heartbeat"] = now
+                    _write_cron_relay(state_dir, cur)
+                print(json.dumps({
+                    "action": "continue_check",
+                    "remaining_secs": max(1, int(relay_until - now)),
+                    "waited_secs": round(time.monotonic() - start, 2),
+                }, ensure_ascii=False))
+                return 0
+
+            time.sleep(max(0.05, min(0.5, remaining)))
+    finally:
+        _unlock_and_close(lock_f)
 
 
 def get_receiver_status(state_dir, stale_secs=None, now=None):
@@ -898,6 +1087,8 @@ def evaluate_monitor_check(state_dir, ddir, offline=False, now=None,
     proc_path = os.path.join(state_dir, PROCESSING_NAME)
     is_warm = warm_alive(state_dir, now=now)
     details["warm_active"] = is_warm
+    cron_relay_active = _is_flock_held_by_other(os.path.join(state_dir, CRON_WAIT_LOCK_NAME))
+    details["cron_relay_active"] = cron_relay_active
 
     proc_active = False
     if os.path.exists(proc_path):
@@ -930,7 +1121,7 @@ def evaluate_monitor_check(state_dir, ddir, offline=False, now=None,
         details["pending_age_secs"] = p_age
         if p_age >= 900:
             reasons.append("pending_backlog")
-        elif p_age >= pending_stale_secs and not is_warm and not proc_active:
+        elif p_age >= pending_stale_secs and not is_warm and not proc_active and not cron_relay_active:
             reasons.append("pending_messages")
 
     # Alert state inspection
@@ -1054,6 +1245,12 @@ def main(argv=None):
     p_check = sub.add_parser("check", help="Check queue/alerts (with optional micro-wait)")
     p_check.add_argument("--wait", type=int, default=0,
                          help="Micro-wait seconds when idle (0 disables)")
+    p_check.add_argument("--total-secs", type=int, default=0,
+                         help="Total baton-relay standby window in seconds (0 uses single-shot wait)")
+    p_check.add_argument("--continue", dest="continuing", action="store_true",
+                         help="Continue an existing baton-relay standby shift")
+    p_check.add_argument("--handoff-wait", type=float, default=6.0,
+                         help="Seconds to wait for previous relay shift handoff when lock is held")
     p_check.add_argument("--auto-claim", action="store_true",
                          help="Atomically claim pending batch + load cold context")
     p_check.add_argument("--chatlog-lines", type=int, default=30)

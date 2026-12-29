@@ -1099,6 +1099,30 @@ def _load_xiaodou_queue():
         return None
 
 
+def _start_window_worker(state_dir, ddir, stop_flag):
+    """Keep reminder network calls independent of polling and scheduled sends."""
+    queue = _load_xiaodou_queue()
+    if queue is None:
+        return None
+
+    def worker():
+        heartbeat = os.path.join(state_dir, "ilink-window-worker-heartbeat")
+        while not stop_flag.get("stop"):
+            try:
+                with open(heartbeat, "w", encoding="utf-8"):
+                    pass
+                result = queue.run_window_nudge(state_dir, ddir)
+                if not result["ok"]:
+                    print("WINDOW_NUDGE_FAILED", flush=True)
+            except Exception as exc:
+                print(f"WINDOW_NUDGE_ERROR: {type(exc).__name__}", flush=True)
+            time.sleep(30)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return thread
+
+
 def _start_schedule_worker(state_dir, ddir, stop_flag, interval_secs=5.0,
                            runner=None):
     """Run local scheduled outbox dispatch periodically inside resident daemon."""
@@ -1166,6 +1190,7 @@ def run_queue_only():
         flush=True,
     )
     _start_schedule_worker(state_dir, ddir, stop_flag)
+    _start_window_worker(state_dir, ddir, stop_flag)
     try:
         while not stop_flag["stop"]:
             outcome, _ = queue_only_step(state_dir, ddir)
@@ -1233,6 +1258,7 @@ def main():
             pass
         _touch_receiver_heartbeat(state_dir)
         _start_schedule_worker(state_dir, os.environ.get("ILINK_DATA_DIR") or DATA_DIR, llm_stop_flag)
+        _start_window_worker(state_dir, os.environ.get("ILINK_DATA_DIR") or DATA_DIR, llm_stop_flag)
     backoff = 1
     handle_failures = 0
     noticed_expired = False

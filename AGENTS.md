@@ -55,7 +55,7 @@ bash /home/user/wechat-xiaodou-bridge/examples/xiaodou/xiaodou-onboard.sh status
 ```
 
 解析返回的 JSON 中的 `state`：
-- `"DONE"`：`session.json` 和 `owner.json` 均已落盘（引导器已自动清理旧过期告警并拉起常驻收信引擎），**立刻进入第 2 步确认收信运行状态并配齐 Monitor + 4 条接力棒 Cron + 1 条凌晨 04:00 记忆整理 Cron 后完成上线！**
+- `"DONE"`：`session.json` 和 `owner.json` 均已落盘（引导器已自动清理旧过期告警并拉起常驻收信引擎），**立刻进入第 2 步确认收信运行状态并配齐 Monitor + 4 条接力棒 Cron + 1 条凌晨 04:00 记忆整理 Cron + 1 条 23 小时窗口保活提醒 Cron 后完成上线！**
 - `"BIND_WAITING"`：微信扫码已确认，但机器人还没收到主人的第一条绑定消息。温柔提醒主人：“微信扫码已经登录成功啦！请再给刚才绑定的微信机器人发任意一条消息（比如‘你好’），收到欢迎消息和迎新图片就绑定完成了，发完叫我一声～”
 - `"WAITING_SCAN"`：还没检测到扫码确认。提醒主人扫码点确认并顺手发一条微信消息；若二维码已超时，重跑 `xiaodou-onboard.sh start --force` 发新图。
 - `"LOGIN_FAILED"` / `"LOGIN_INTERRUPTED"` / `"BIND_TIMEOUT"` / `"BIND_FAILED"`：根据 `detail` 简短说明原因，并重跑 `bash /home/user/wechat-xiaodou-bridge/examples/xiaodou/xiaodou-onboard.sh start` 重新发出二维码或重开绑定窗口。
@@ -173,9 +173,33 @@ LLM_MERGE_WINDOW=3
 4. 全程静默，立刻结束本轮。
 ```
 
-### 2.6 上线自检并立即清理已入队消息
+### 2.6 必配：23 小时会话窗口保活提醒 Cron（每小时静默检查，到点主动提醒主人回复）
 
-部署完第 2.1–2.5 步后，立刻核对定时任务数量（必须 **1 条 Active Monitor + 4 条 Active 接力棒 Cron + 1 条凌晨 04:00 记忆整理 Cron**；若缺任意一项必须先补齐再宣称上线），再执行健康检查并跑一次快检清理已入队消息：
+根据主人实测，主动推送窗口可能在最后来信后 23 小时至 23 小时 15 分关闭。常驻 daemon 每 30 秒检查一次，默认满 **22 小时 30 分**提醒主人回复，满 **23 小时**停止发送。只有主人再次来信才重新计时。每小时 Cron 作为兜底，与常驻进程共用发送锁、状态和幂等键。
+
+- **Cron 表达式**：`7 * * * *`（每小时第 7 分钟，间隔 3600s 满足平台下限；错开 `0/15/30/45` 分的接力棒 Cron；小时段是 `*`，`Asia/Shanghai` 与 `UTC` 回执通用）。
+- **执行脚本**：`bash <REPO>/examples/xiaodou/xiaodou-window-nudge.sh`（判定全部在脚本内完成，小豆不用自己算时间）。
+- **判定规则**（读取 `data/contacts.json` 里主人最后一条来信的 `updated_at`，缺失时回退 `chatlog.md` 的“用户：”行）：
+  - 尚未到提醒时间 → `skip / window_active`；
+  - 已对这条来信提醒过 → `skip / already_nudged`（同一条来信只提醒一次，状态存 `state/ilink-window-nudge.json`，发送幂等键 `window-nudge-<最后来信时间戳>`）；
+  - 已满 23 小时 → `skip / window_expired`，停止重试；
+  - 满 22 小时 30 分且未满 23 小时 → 主动推送提醒并写回 `chatlog.md`，返回 `action == "sent"`。
+  - 常驻提醒心跳失效时，若下次 Cron 距 23 小时截止不足 15 分钟或会越过截止线，本班可提前提醒（`early_guard`）。失败后间隔至少 5 分钟，同一条来信最多尝试 3 次。
+- 如果把 Cron 改到别的分钟，必须在 `<REPO>/.env.xiaodou` 同步写 `ILINK_WINDOW_CRON_MINUTE=<分钟>`（默认 `7`）。
+
+- **Cron 执行提示词**：
+
+```text
+23 小时会话窗口保活检查（<REPO>）：
+运行 bash <REPO>/examples/xiaodou/xiaodou-window-nudge.sh
+- action == "sent"：提醒已主动发给主人微信，静默结束本轮，不要再向微信或主聊天补发任何消息；
+- action == "skip"：本次无需提醒，静默结束本轮；
+- action == "error"：用一句话向主聊天说明发送失败原因，结束本轮（不要把整段 JSON 贴进微信）。
+```
+
+### 2.7 上线自检并立即清理已入队消息
+
+部署完第 2.1–2.6 步后，立刻核对定时任务数量（必须 **1 条 Active Monitor + 4 条 Active 接力棒 Cron + 1 条凌晨 04:00 记忆整理 Cron + 1 条 23 小时窗口保活 Cron**；若缺任意一项必须先补齐再宣称上线），再执行健康检查并跑一次快检清理已入队消息：
 
 ```bash
 source <REPO>/examples/xiaodou/env.sh && python3 ilink.py health
@@ -183,7 +207,7 @@ bash <REPO>/examples/xiaodou/xiaodou-receiver.sh status
 bash <REPO>/examples/xiaodou/xiaodou-check.sh --no-wait
 ```
 
-必须同时确认：`xiaodou-receiver.sh status` 返回 `"running": true`、`ilink.py health` 输出 `verdict: OK`、且已建成 4 条接力棒 Cron + 1 条 04:00 整理 Cron；若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，在本轮主聊天里按第 3 节回复完该批消息并完成 `complete` 后，**直接向主人汇报上线完成（不要在当前主聊天交互轮里阻塞执行接力棒或 50 分钟 `xiaodou-warm-wait.sh`，后续守候由已建好的 4 条接力棒 Cron 自动接管）**：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + 4 条接力棒 Cron（`0/15/30/45` 分交棒，守候期间每 0.5 秒检查队列）+ 每天 04:00 记忆整理 Cron + 50 分钟热态连聊，现在可以直接在微信里给我发条消息试试～”
+必须同时确认：`xiaodou-receiver.sh status` 返回 `"running": true`、`ilink.py health` 输出 `verdict: OK`、且已建成 4 条接力棒 Cron + 1 条 04:00 整理 Cron + 1 条 23 小时窗口保活 Cron；若 `xiaodou-check.sh --no-wait` 返回 `action == "work"`，在本轮主聊天里按第 3 节回复完该批消息并完成 `complete` 后，**直接向主人汇报上线完成（不要在当前主聊天交互轮里阻塞执行接力棒或 50 分钟 `xiaodou-warm-wait.sh`，后续守候由已建好的 4 条接力棒 Cron 自动接管）**：“微信已全部接入完成！当前已配好 1 小时保底 Monitor + 4 条接力棒 Cron（`0/15/30/45` 分交棒，守候期间每 0.5 秒检查队列）+ 每天 04:00 记忆整理 Cron + 每小时 23 小时窗口保活提醒 Cron + 50 分钟热态连聊，现在可以直接在微信里给我发条消息试试～”
 
 ---
 

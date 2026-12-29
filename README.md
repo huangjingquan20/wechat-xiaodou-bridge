@@ -86,7 +86,7 @@
   - 发送幂等键 `--key <message_id>` + `xiaodou_queue.py send` 防呆封装；
   - 队列损坏自动隔离 `.corrupt-*`；`processing` 超 10 分钟自动无损合并回 `pending` 前部重试。
 - **连发消息合并**：发送前调 `xiaodou_queue.py recheck`，思考期间新到的消息自动合并，一条综合回复（或自然 2–3 短气泡）应对整批连发。
-- **多模态与定时主动推送**：支持收发图片、文件、视频（AES-128-ECB 加密 CDN + 断点续传）、收语音自动转写；内置 `xiaodou-push.sh` 一键主动推微信（自动解析 Owner 并写回 `chatlog.md`）与 `xiaodou_queue.py schedule` 本地定时外发队列（常驻 `daemon.py` 每 5 秒检查到点秒发，突破平台 1 小时限制支持任意分钟级提醒与每日固定提醒）。
+- **多模态与定时主动推送**：支持收发图片、文件、视频（AES-128-ECB 加密 CDN + 断点续传）、收语音自动转写；内置 `xiaodou-push.sh` 一键主动推微信（自动解析 Owner 并写回 `chatlog.md`）与 `xiaodou_queue.py schedule` 本地定时外发队列（常驻 `daemon.py` 每 5 秒检查到点秒发，突破平台 1 小时限制支持任意分钟级提醒与每日固定提醒）；`xiaodou-window-nudge.sh` 每小时兜底检查。常驻进程在最后来信后 22 小时 30 分提醒主人回一句，按实测最早关闭时间在 23 小时停止发送。
 - **告警闭环**：Token 过期首次报 + 每小时复报、轮询连续失败满 10 分钟告警、恢复正常主动报平安、`TOKEN_STALE` 临时抖动不误报。
 - **内置 Mem0 风格自动上下文压缩（零依赖开箱即用）**：借鉴 [mem0ai/mem0](https://github.com/mem0ai/mem0) 理念内置 `xiaodou_memory.py`（并支持 `XIAODOU_MEMORY_ENGINE=mem0` 可选对接官方 `mem0ai` SDK）：
   - **动态上下文和语义检索**。冷启动按来信选择历史上下文预算，独立问候、日常聊天、回忆、复杂任务默认分别最多带入 300、1000、2000、3200 字。内置中文概念向量结合 BM25、实体匹配、时间衰减检索，不需要下载模型或申请新密钥。
@@ -103,6 +103,7 @@
 | **全天保活 + 唤醒 Monitor（必配）** | `poll_interval_secs=3600`（每 1 小时），`script_timeout_secs=60` | `bash <REPO>/examples/xiaodou/xiaodou-monitor.sh`（严格只读） | 0 消耗巡检；有未读消息、收信掉线或 Token 过期立即唤醒 |
 | **白天接力棒 Cron（默认必配 4 条）** | `0/15/30/45 0,7-23 * * *`（`Asia/Shanghai` 回执；若回执为 `UTC` 则用 `0-16,23`） | `bash <REPO>/examples/xiaodou/xiaodou-check.sh`（分段 `continue_check` + 平滑交棒）与 `xiaodou-warm-wait.sh` | 每条间隔均 = 3600s 合规，文件通知唤醒 + 抗 10 分钟 jitter + 50 分钟热态连聊 |
 | **凌晨深度整理 + 月度归档 Cron（必配）** | `0 4 * * *`（`Asia/Shanghai` 每天 04:00；`UTC` 写 `0 20 * * *`） | `memory review-pending` + 大模型复盘 + `compact --force --summary-stdin`（每月 1 日顺手归档清理） | 每天一次静默梳理长期记忆与滚动摘要，白天对话不频繁压缩 |
+| **23 小时窗口保活提醒 Cron（必配）** | `7 * * * *`（每小时第 7 分钟，间隔 3600s；`*` 小时段任意时区一致） | `bash <REPO>/examples/xiaodou/xiaodou-window-nudge.sh`（常驻提醒异常时可提前发，同一条来信只提醒一次） | 常驻进程每 30 秒检查，默认满 22 小时 30 分提醒，满 23 小时停止 |
 
 ---
 
@@ -135,6 +136,7 @@ python3 ilink.py stats                                # 纯本地统计快照
 python3 examples/xiaodou/xiaodou_queue.py memory stats  # 查看 Mem0 长期记忆与压缩率统计
 python3 examples/xiaodou/xiaodou_queue.py latency       # 查看最近 100 条首条回复的耗时
 bash examples/xiaodou/xiaodou-push.sh --text '你好'    # 一键主动推微信给主 Owner（自动记入 chatlog.md）
+bash examples/xiaodou/xiaodou-window-nudge.sh --dry-run  # 只读查看 23 小时窗口提醒现在该不该发（不发送、不落状态）
 python3 examples/xiaodou/xiaodou_queue.py schedule add --in 10m --text '10分钟提醒'   # 本地定时提醒（--at / --daily）
 python3 examples/xiaodou/xiaodou_queue.py schedule list                            # 查看待触发定时推送
 python3 ilink.py proactive <owner_id> -               # 底层主动推送文本（正文走 stdin）

@@ -95,4 +95,17 @@ export LLM_MSG_MAX_CHARS="${LLM_MSG_MAX_CHARS:-600}"
 # older than this are dropped instead of firing hours late; daily jobs advance.
 export ILINK_SCHEDULE_GRACE_SECS="${ILINK_SCHEDULE_GRACE_SECS:-3600}"
 
+# 23-hour proactive-message window keepalive (hourly `window nudge` Cron at
+# minute 7). After ILINK_WINDOW_NUDGE_AFTER_SECS of owner silence, push one
+# short reminder asking the owner to reply — a reply re-activates the 23h
+# window. ILINK_WINDOW_TTL_SECS is the hard cutoff; when the next hourly tick
+# would land within ILINK_WINDOW_NUDGE_MARGIN_SECS of it, the reminder fires
+# one tick early. Keep ILINK_WINDOW_CRON_MINUTE equal to the Cron minute.
+export ILINK_WINDOW_NUDGE_AFTER_SECS="${ILINK_WINDOW_NUDGE_AFTER_SECS:-81000}"
+export ILINK_WINDOW_TTL_SECS="${ILINK_WINDOW_TTL_SECS:-82800}"
+export ILINK_WINDOW_NUDGE_MARGIN_SECS="${ILINK_WINDOW_NUDGE_MARGIN_SECS:-900}"
+export ILINK_WINDOW_CRON_MINUTE="${ILINK_WINDOW_CRON_MINUTE:-7}"
+# Optional custom wording (default is a short natural "reply to me" nudge):
+# export ILINK_WINDOW_NUDGE_TEXT="在吗～回我一句呗，不然窗口就要过期啦"
+
 mkdir -p "$ILINK_DATA_DIR" "$ILINK_HOOK_STATE_DIR"

@@ -60,6 +60,7 @@ MEMORY_EVENTS_NAME = "memory-events.jsonl"
 CHATLOG_NAME = "chatlog.md"
 SCHEDULE_NAME = "ilink-scheduled.json"
 SCHEDULE_RUN_LOCK_NAME = "ilink-schedule-run.lock"
+WINDOW_NUDGE_NAME = "ilink-window-nudge.json"
 
 PROCESSING_STALE_SECS = 600
 WARM_HEARTBEAT_FRESH_SECS = 45
@@ -68,6 +69,21 @@ ALERT_REPEAT_SECS = 3600
 MEMORY_EVENTS_MAX_LINES = 200
 SCHEDULE_GRACE_SECS_DEFAULT = 3600
 SCHEDULE_MAX_RETRIES = 5
+
+# 23h proactive-message window keepalive (hourly Cron -> `window nudge`).
+# After WINDOW_NUDGE_AFTER_SECS of owner silence, send one short reminder
+# asking the owner to reply, which re-activates the 24h window. The Cron runs
+# hourly at minute WINDOW_CRON_MINUTE; if the next tick would land inside
+# WINDOW_NUDGE_MARGIN_SECS of the 23h cutoff, the nudge goes out one tick early.
+WINDOW_NUDGE_AFTER_SECS_DEFAULT = 81000  # 22h30
+WINDOW_TTL_SECS_DEFAULT = 82800          # 23h
+WINDOW_NUDGE_MARGIN_SECS_DEFAULT = 900   # 15 min safety margin before expiry
+WINDOW_CRON_MINUTE_DEFAULT = 7           # matches the recommended `7 * * * *` Cron
+WINDOW_NUDGE_TEXT_DEFAULT = (
+    "在吗～回我一句呗，随便说点什么都行，"
+    "不然等一会儿我想主动找你的时候，窗口就过期啦。"
+)
+WINDOW_NUDGE_MAX_ATTEMPTS = 3  # bounded retries for a failed send per owner message
 
 
 def get_data_dir():
@@ -1719,6 +1735,364 @@ def run_due_schedules(state_dir, ddir, now=None, grace_secs=None, pusher=None):
         _unlock_and_close(lock_f)
 
 
+def _env_secs(name, default):
+    try:
+        raw = os.environ.get(name)
+        if raw is None or str(raw).strip() == "":
+            return int(default)
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def list_owner_ids(ddir):
+    """All allowlisted owner ids from data/owner.json, primary first."""
+    try:
+        with open(os.path.join(ddir, "owner.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    ids = []
+    others = data.get("owner_ids")
+    for uid in [data.get("owner_id")] + (others if isinstance(others, list) else []):
+        if not isinstance(uid, str):
+            continue
+        uid = uid.strip()
+        if uid and uid not in ids:
+            ids.append(uid)
+    return ids
+
+
+_CHATLOG_USER_TS_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*用户："
+)
+
+
+def _chatlog_last_user_at(ddir):
+    """Newest "用户：" line timestamp in ddir/chatlog.md, or 0."""
+    path = os.path.join(ddir, CHATLOG_NAME)
+    last = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = _CHATLOG_USER_TS_RE.match(line)
+                if not m:
+                    continue
+                try:
+                    ts = int(time.mktime(time.strptime(
+                        m.group(1), "%Y-%m-%d %H:%M:%S")))
+                except (OverflowError, ValueError):
+                    continue
+                if ts > last:
+                    last = ts
+    except OSError:
+        return 0
+    return last
+
+
+def last_owner_message_at(state_dir, ddir, uid):
+    """(timestamp, source) of uid's latest inbound WeChat message.
+
+    `contacts.json[uid].updated_at` is refreshed by `ilink.py poll` on every
+    inbound allowlisted message, so it tracks the real arrival time. The
+    chatlog "用户：" line is written only when the reply completes (it can be
+    minutes or hours late), so it is a fallback, never allowed to override
+    contacts.
+    """
+    ts = 0
+    source = ""
+    try:
+        with open(os.path.join(ddir, "contacts.json"), "r", encoding="utf-8") as f:
+            contacts = json.load(f)
+        entry = contacts.get(uid) if isinstance(contacts, dict) else None
+        if isinstance(entry, dict):
+            ts = int(entry.get("updated_at") or 0)
+            if ts > 0:
+                source = "contacts"
+    except Exception:
+        ts = 0
+    if ts <= 0:
+        _, sender_ddir = _sender_dirs(state_dir, ddir, uid)
+        ts = _chatlog_last_user_at(sender_ddir)
+        if ts > 0:
+            source = "chatlog"
+    return ts, source
+
+
+def _read_window_state(state_dir):
+    path = os.path.join(state_dir, WINDOW_NUDGE_NAME)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("owners"), dict):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "owners": {}}
+
+
+def _write_window_state(state_dir, data):
+    _atomic_json_write(os.path.join(state_dir, WINDOW_NUDGE_NAME), data)
+
+
+def secs_until_next_tick(now, minute):
+    """Seconds from `now` to the next hourly tick at clock-minute `minute`."""
+    minute = int(minute) % 60
+    dt = datetime.fromtimestamp(int(now)).replace(
+        minute=minute, second=0, microsecond=0)
+    ts = int(dt.timestamp())
+    if ts <= int(now):
+        ts = int((dt + timedelta(hours=1)).timestamp())
+    return max(0, ts - int(now))
+
+
+def _window_verdict(uid, last_at, source, prev, cur_now, after_secs, ttl_secs,
+                    next_tick_in, margin_secs, max_attempts, force=False):
+    """Per-owner decision: skip (with reason) or due (with trigger)."""
+    out = {
+        "to": uid,
+        "last_user_at": int(last_at or 0),
+        "source": source,
+        "elapsed_secs": None,
+        "due": False,
+        "trigger": "",
+        "action": "skip",
+        "reason": "",
+    }
+    if not last_at:
+        out["reason"] = "no_owner_message"
+        if not force:
+            return out
+        out["due"] = True
+        out["trigger"] = "force"
+        out["action"] = "send"
+        out["reason"] = "nudged"
+        return out
+
+    elapsed = max(0, int(cur_now) - int(last_at))
+    out["elapsed_secs"] = elapsed
+
+    if not force:
+        nudged = int(prev.get("nudged_for") or 0) == int(last_at)
+        if nudged:
+            out["reason"] = "window_expired" if elapsed >= ttl_secs else "already_nudged"
+            return out
+        fail_count = 0
+        if int(prev.get("fail_for") or 0) == int(last_at):
+            fail_count = int(prev.get("fail_count") or 0)
+        if elapsed >= ttl_secs:
+            out["reason"] = "window_expired"
+            return out
+        if fail_count >= max_attempts:
+            out["reason"] = "attempts_exhausted"
+            return out
+        if fail_count:
+            if cur_now - int(prev.get("last_attempt_at") or 0) < 300:
+                out["reason"] = "retry_wait"
+                return out
+            out["trigger"] = "retry"
+        elif elapsed >= after_secs:
+            out["trigger"] = "threshold"
+        elif next_tick_in and elapsed + next_tick_in + margin_secs >= ttl_secs:
+            out["trigger"] = "early_guard"
+        else:
+            out["reason"] = "window_active"
+            return out
+    else:
+        out["trigger"] = "force"
+
+    out["due"] = True
+    out["action"] = "send"
+    out["reason"] = "nudged"
+    return out
+
+
+def run_window_nudge(state_dir, ddir, now=None, after_secs=None, ttl_secs=None,
+                     margin_secs=None, tick_minute=None, text=None,
+                     dry_run=False, force=False, pusher=None):
+    """Serialize Cron and resident checks without blocking the receive queue."""
+    lock = None
+    if not dry_run:
+        lock = _try_acquire_nb_lock(os.path.join(state_dir, "ilink-window-nudge.lock"))
+        if lock is None:
+            return {"ok": True, "action": "skip", "reason": "busy", "results": []}
+    try:
+        return _check_window(state_dir, ddir, now, after_secs, ttl_secs, margin_secs,
+                             tick_minute, text, dry_run, force, pusher)
+    finally:
+        _unlock_and_close(lock)
+
+
+def _check_window(state_dir, ddir, now, after_secs, ttl_secs, margin_secs,
+                  tick_minute, text, dry_run, force, pusher):
+    cur_now = int(time.time()) if now is None else int(now)
+    if after_secs is None:
+        after_secs = _env_secs("ILINK_WINDOW_NUDGE_AFTER_SECS",
+                               WINDOW_NUDGE_AFTER_SECS_DEFAULT)
+    if ttl_secs is None:
+        ttl_secs = _env_secs("ILINK_WINDOW_TTL_SECS", WINDOW_TTL_SECS_DEFAULT)
+    if margin_secs is None:
+        margin_secs = _env_secs("ILINK_WINDOW_NUDGE_MARGIN_SECS",
+                                WINDOW_NUDGE_MARGIN_SECS_DEFAULT)
+    if tick_minute is None:
+        tick_minute = _env_secs("ILINK_WINDOW_CRON_MINUTE",
+                                WINDOW_CRON_MINUTE_DEFAULT)
+    tick_minute = int(tick_minute) % 60
+    if text is None:
+        text = ((os.environ.get("ILINK_WINDOW_NUDGE_TEXT") or "").strip()
+                or WINDOW_NUDGE_TEXT_DEFAULT)
+
+    owners = list_owner_ids(ddir)
+    result = {
+        "ok": True,
+        "action": "skip",
+        "reason": "no_owner",
+        "now": cur_now,
+        "after_secs": int(after_secs),
+        "ttl_secs": int(ttl_secs),
+        "margin_secs": int(margin_secs),
+        "tick_minute": tick_minute,
+        "dry_run": bool(dry_run),
+        "force": bool(force),
+        "results": [],
+    }
+    if not owners:
+        return result
+
+    state = _read_window_state(state_dir)
+    # A healthy resident worker checks every 30s. Only the hourly fallback
+    # needs to anticipate a missed window on its next run.
+    heartbeat = os.path.join(state_dir, "ilink-window-worker-heartbeat")
+    next_tick_in = secs_until_next_tick(cur_now, tick_minute)
+    with contextlib.suppress(OSError):
+        if 0 <= cur_now - os.stat(heartbeat).st_mtime < 90:
+            next_tick_in = 0
+    push_fn = pusher or proactive_push
+    updates = {}
+    results = []
+    sent_any = False
+    failed_any = False
+    any_due = False
+
+    for uid in owners:
+        if now is None:
+            cur_now = int(time.time())
+        prev = state["owners"].get(uid)
+        prev = dict(prev) if isinstance(prev, dict) else {}
+        last_at, source = last_owner_message_at(state_dir, ddir, uid)
+        rec = _window_verdict(
+            uid, last_at, source, prev, cur_now, int(after_secs), int(ttl_secs),
+            next_tick_in, int(margin_secs), WINDOW_NUDGE_MAX_ATTEMPTS,
+            force=force)
+        if not rec["due"]:
+            results.append(rec)
+            continue
+
+        any_due = True
+        if force:
+            key = f"window-nudge-force-{cur_now}"
+        else:
+            # Due without force always has last_at > 0 (see _window_verdict).
+            key = f"window-nudge-{int(last_at)}"
+        rec["key"] = key
+
+        if dry_run:
+            rec["action"] = "would_send"
+            results.append(rec)
+            continue
+
+        if uid not in list_owner_ids(ddir) or (not force and
+                last_owner_message_at(state_dir, ddir, uid)[0] != last_at):
+            rec.update(action="skip", reason="owner_changed", due=False)
+            results.append(rec)
+            continue
+        try:
+            push = push_fn(state_dir, ddir, text=text, to_user_id=uid, key=key)
+        except (OSError, subprocess.SubprocessError) as exc:
+            push = {"ok": False, "error": type(exc).__name__}
+        if push.get("ok"):
+            already = bool(push.get("already_sent"))
+            rec["action"] = "sent"
+            rec["reason"] = "nudged"
+            rec["already_sent"] = already
+            sent_any = True
+            if last_at and not force:
+                upd = dict(prev)
+                upd.update({
+                    "last_user_at": int(last_at),
+                    "nudged_for": int(last_at),
+                    "nudged_at": cur_now,
+                    "result": "sent",
+                    "last_error": "",
+                    "fail_for": 0,
+                    "fail_count": 0,
+                })
+                updates[uid] = upd
+            _append_poll_log(
+                ddir,
+                f"WINDOW_NUDGE_SENT to={uid} last_user_at={int(last_at)} "
+                f"elapsed={rec['elapsed_secs']} trigger={rec['trigger']} "
+                f"already={int(already)}",
+            )
+        else:
+            rec["action"] = "error"
+            rec["reason"] = "send_failed"
+            err = (push.get("error") or push.get("stderr")
+                   or push.get("stdout") or "unknown")
+            rec["error"] = str(err)[:300]
+            failed_any = True
+            if not force:
+                attempts = 1
+                if int(last_at or 0) and int(prev.get("fail_for") or 0) == int(last_at):
+                    attempts = int(prev.get("fail_count") or 0) + 1
+                upd = dict(prev)
+                upd.update({
+                    "last_user_at": int(last_at or 0),
+                    "last_attempt_at": cur_now,
+                    "result": "failed",
+                    "last_error": rec["error"],
+                    "fail_for": int(last_at or 0),
+                    "fail_count": attempts,
+                })
+                updates[uid] = upd
+            _append_poll_log(
+                ddir,
+                f"WINDOW_NUDGE_FAILED to={uid} last_user_at={int(last_at or 0)} "
+                f"err={rec['error']}",
+            )
+        results.append(rec)
+
+    if updates and not dry_run:
+        with queue_lock(state_dir):
+            fresh = _read_window_state(state_dir)
+            fresh["version"] = 1
+            for uid, upd in updates.items():
+                fresh["owners"][uid] = upd
+            fresh["updated_at"] = cur_now
+            _write_window_state(state_dir, fresh)
+
+    result["results"] = results
+    if sent_any and not failed_any:
+        result["action"] = "sent"
+        result["reason"] = "nudged"
+    elif failed_any:
+        result["action"] = "error"
+        result["reason"] = "send_failed"
+        result["ok"] = False
+    else:
+        reasons = []
+        for rec in results:
+            if rec["reason"] not in reasons:
+                reasons.append(rec["reason"])
+        result["reason"] = ",".join(reasons) if reasons else "no_owner"
+        if dry_run and any_due:
+            result["action"] = "would_send"
+            result["reason"] = "would_send"
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="xiaodou_queue.py",
@@ -1783,6 +2157,20 @@ def main(argv=None):
     p_sc = sched_sub.add_parser("cancel", help="Cancel a scheduled push by ID")
     p_sc.add_argument("job_id")
     sched_sub.add_parser("run-due", help="Immediately dispatch any due scheduled pushes")
+
+    p_win = sub.add_parser(
+        "window", help="23h proactive-message window keepalive (hourly Cron)")
+    win_sub = p_win.add_subparsers(dest="win_cmd", required=True)
+    p_wn = win_sub.add_parser(
+        "nudge", help="Remind the owner to reply after 22h30 of silence")
+    p_wn.add_argument("--dry-run", action="store_true",
+                      help="Evaluate and print the verdict without sending or saving state")
+    p_wn.add_argument("--force", action="store_true",
+                      help="Send now regardless of timers (manual test; state is not touched)")
+    p_wn.add_argument("--text", default=None,
+                      help="Override the reminder text for this run only")
+    win_sub.add_parser(
+        "status", help="Read-only view: would the hourly Cron nudge right now?")
 
     p_comp = sub.add_parser("complete", help="Clear processing & append chatlog/events")
     p_comp.add_argument("--user-text", default="")
@@ -1901,6 +2289,19 @@ def main(argv=None):
             res = run_due_schedules(state_dir, ddir)
             print(json.dumps({"ok": True, **res}, ensure_ascii=False))
             return 0
+    if args.cmd == "window":
+        if args.win_cmd == "status":
+            res = run_window_nudge(state_dir, ddir, dry_run=True)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        res = run_window_nudge(
+            state_dir, ddir,
+            dry_run=bool(args.dry_run),
+            force=bool(args.force),
+            text=args.text,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if args.cmd == "complete":
         user_text = args.user_text
         bot_text = args.bot_text
